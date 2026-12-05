@@ -17,6 +17,9 @@ enum Message {
     CharacterSelected(Option<String>),
     StyleSelected(Option<u32>),
     SpeedChanged(Option<f64>),
+    PitchChanged(Option<f64>),
+    IntonationChanged(Option<f64>),
+    VolumeChanged(Option<f64>),
     Speak,
     SpeakDone(Vec<u8>),
     SpeakFailed(String),
@@ -39,9 +42,9 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
                 Err(err) => Message::EngineFailed(format!("{err:#}")),
             });
         }
-        Effect::SynthesizePlay { engine, text, style_id, speed } => {
+        Effect::SynthesizePlay { engine, text, style_id, params } => {
             _ = context.spawn_background(move |_| {
-                match engine.synthesize(&text, style_id, speed) {
+                match engine.synthesize(&text, style_id, params) {
                     Ok(wav) => {
                         if let Err(err) = playback::play_wav(wav.clone()) {
                             return Message::PlaybackFailed(wav, format!("{err:#}"));
@@ -80,6 +83,9 @@ impl Component for VoiceApp {
             Message::StyleSelected(Some(id)) => self.vm.on_style_selected(id),
             Message::CharacterSelected(None) | Message::StyleSelected(None) => {},
             Message::SpeedChanged(value) => self.vm.on_speed_changed(value),
+            Message::PitchChanged(value) => self.vm.on_pitch_changed(value),
+            Message::IntonationChanged(value) => self.vm.on_intonation_changed(value),
+            Message::VolumeChanged(value) => self.vm.on_volume_changed(value),
             Message::Speak => {
                 if let Some(effect) = self.vm.on_speak() {
                     run_effect(context, effect);
@@ -161,6 +167,27 @@ impl Component for VoiceApp {
                             .value(Some(vm.speed))
                             .is_enabled(interactive)
                             .on_value_changed(context.callback(Message::SpeedChanged)),
+                        TextBlock::new().text("音高"),
+                        NumberBox::new()
+                            .minimum(-0.15)
+                            .maximum(0.15)
+                            .value(Some(vm.pitch))
+                            .is_enabled(interactive)
+                            .on_value_changed(context.callback(Message::PitchChanged)),
+                        TextBlock::new().text("抑揚"),
+                        NumberBox::new()
+                            .minimum(0.0)
+                            .maximum(2.0)
+                            .value(Some(vm.intonation))
+                            .is_enabled(interactive)
+                            .on_value_changed(context.callback(Message::IntonationChanged)),
+                        TextBlock::new().text("音量"),
+                        NumberBox::new()
+                            .minimum(0.0)
+                            .maximum(2.0)
+                            .value(Some(vm.volume))
+                            .is_enabled(interactive)
+                            .on_value_changed(context.callback(Message::VolumeChanged)),
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(8.0)

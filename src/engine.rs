@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use anyhow::{Context as _, anyhow};
-use typed_floats::tf32::PositiveFinite;
+use typed_floats::tf32::{NonNaNFinite, PositiveFinite};
 use voicevox_core::blocking::{Onnxruntime, OpenJtalk, Synthesizer, VoiceModelFile};
 use voicevox_core::{AccelerationMode, StyleId, StyleType};
 
@@ -15,6 +15,22 @@ pub struct StyleInfo {
 pub struct CharacterInfo {
     pub name: String,
     pub styles: Vec<StyleInfo>,
+}
+
+/// 音声合成のパラメータ一式（VOICEVOX の AudioQuery の各 scale に対応）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechParams {
+    pub speed: f64,
+    pub pitch: f64,
+    pub intonation: f64,
+    pub volume: f64,
+}
+
+impl Default for SpeechParams {
+    /// VOICEVOX の標準値。
+    fn default() -> Self {
+        Self { speed: 1.0, pitch: 0.0, intonation: 1.0, volume: 1.0 }
+    }
 }
 
 /// 音声合成は背景スレッドで行う。
@@ -116,13 +132,19 @@ impl SynthEngine {
         Ok(Self { synth: Mutex::new(synth), characters })
     }
 
-    pub fn synthesize(&self, text: &str, style_id: u32, speed_scale: f64) -> anyhow::Result<Vec<u8>> {
+    pub fn synthesize(&self, text: &str, style_id: u32, params: SpeechParams) -> anyhow::Result<Vec<u8>> {
         let synth = self.synth.lock().map_err(|_| anyhow!("Synthesizer のロックが壊れています"))?;
         let style = StyleId::new(style_id);
         let mut query = synth.create_audio_query(text, style)
             .context("AudioQuery の生成に失敗")?;
-        query.speed_scale = PositiveFinite::new(speed_scale as f32)
-            .map_err(|_| anyhow!("速度が不正です: {speed_scale}"))?;
+        query.speed_scale = PositiveFinite::new(params.speed as f32)
+            .map_err(|_| anyhow!("速度が不正です: {}", params.speed))?;
+        query.pitch_scale = NonNaNFinite::new(params.pitch as f32)
+            .map_err(|_| anyhow!("音高が不正です: {}", params.pitch))?;
+        query.intonation_scale = NonNaNFinite::new(params.intonation as f32)
+            .map_err(|_| anyhow!("抑揚が不正です: {}", params.intonation))?;
+        query.volume_scale = PositiveFinite::new(params.volume as f32)
+            .map_err(|_| anyhow!("音量が不正です: {}", params.volume))?;
         let wav = synth.synthesis(&query, style)
             .perform()
             .context("音声合成に失敗")?;
@@ -223,7 +245,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut lengths = Vec::new();
         for speed in [0.8, 1.2] {
-            let wav = engine.synthesize(text, style.id, speed)?;
+            let wav = engine.synthesize(text, style.id, SpeechParams { speed, ..SpeechParams::default() })?;
             assert!(wav.len() > 44 && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE");
             let decoder = rodio::Decoder::new(std::io::Cursor::new(wav.clone()))?;
             assert!(decoder.sample_rate() > 0 && decoder.channels() > 0);
@@ -235,7 +257,7 @@ mod tests {
             println!("speed={speed}, samples={count}");
         }
         assert!(lengths[0] > lengths[1], "速度 0.8 の方が長くなるはず");
-        let wav = engine.synthesize(text, style.id, 1.0)?;
+        let wav = engine.synthesize(text, style.id, SpeechParams::default())?;
         // Use a stable path independent of the Windows Reactor test runner's exe path.
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("smoke-output");
         std::fs::create_dir_all(&output)?;

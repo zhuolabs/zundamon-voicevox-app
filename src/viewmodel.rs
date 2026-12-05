@@ -1,6 +1,6 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
 use std::sync::Arc;
-use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
+use crate::engine::{CharacterInfo, SpeechParams, StyleInfo, SynthEngine};
 
 pub enum Effect {
     LoadEngine,
@@ -8,7 +8,7 @@ pub enum Effect {
         engine: Arc<SynthEngine>,
         text: String,
         style_id: u32,
-        speed: f64,
+        params: SpeechParams,
     },
     SaveWav { wav: Arc<Vec<u8>> },
 }
@@ -20,6 +20,9 @@ pub struct ViewModel {
     pub selected_style: u32,
     pub text: String,
     pub speed: f64,
+    pub pitch: f64,
+    pub intonation: f64,
+    pub volume: f64,
     pub busy: bool,
     pub last_wav: Option<Arc<Vec<u8>>>,
     pub status: String,
@@ -35,6 +38,9 @@ impl ViewModel {
                 selected_style: 0,
                 text: String::new(),
                 speed: 1.0,
+                pitch: 0.0,
+                intonation: 1.0,
+                volume: 1.0,
                 busy: false,
                 last_wav: None,
                 status: "エンジンを読み込み中…".to_string(),
@@ -132,6 +138,24 @@ impl ViewModel {
         }
     }
 
+    pub fn on_pitch_changed(&mut self, value: Option<f64>) {
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            self.pitch = v.clamp(-0.15, 0.15);
+        }
+    }
+
+    pub fn on_intonation_changed(&mut self, value: Option<f64>) {
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            self.intonation = v.clamp(0.0, 2.0);
+        }
+    }
+
+    pub fn on_volume_changed(&mut self, value: Option<f64>) {
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            self.volume = v.clamp(0.0, 2.0);
+        }
+    }
+
     pub fn on_speak(&mut self) -> Option<Effect> {
         if self.busy || self.text.trim().is_empty() {
             return None;
@@ -143,7 +167,12 @@ impl ViewModel {
             engine,
             text: self.text.clone(),
             style_id: self.selected_style,
-            speed: self.speed,
+            params: SpeechParams {
+                speed: self.speed,
+                pitch: self.pitch,
+                intonation: self.intonation,
+                volume: self.volume,
+            },
         })
     }
 
@@ -215,6 +244,28 @@ mod tests {
         // A repeated selection notification must not reset the user's style.
         vm.on_character_selected("ずんだもん");
         assert_eq!(vm.selected_style, 1);
+    }
+
+    #[test]
+    fn prosody_defaults_and_limits() {
+        let (mut vm, _) = ViewModel::new();
+        assert_eq!(vm.pitch, 0.0);
+        assert_eq!(vm.intonation, 1.0);
+        assert_eq!(vm.volume, 1.0);
+        vm.on_pitch_changed(Some(1.0));
+        assert_eq!(vm.pitch, 0.15);
+        vm.on_pitch_changed(Some(-1.0));
+        assert_eq!(vm.pitch, -0.15);
+        vm.on_pitch_changed(Some(f64::INFINITY));
+        assert_eq!(vm.pitch, -0.15);
+        vm.on_intonation_changed(Some(9.0));
+        assert_eq!(vm.intonation, 2.0);
+        vm.on_intonation_changed(Some(-1.0));
+        assert_eq!(vm.intonation, 0.0);
+        vm.on_volume_changed(Some(9.0));
+        assert_eq!(vm.volume, 2.0);
+        vm.on_volume_changed(Some(f64::NAN));
+        assert_eq!(vm.volume, 2.0);
     }
 
     #[test]

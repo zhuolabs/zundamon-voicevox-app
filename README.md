@@ -1,6 +1,6 @@
 # VOICEVOX 音声合成アプリ（Rust × Windows Reactor）
 
-Windows Reactor 0.100.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。元の ViewModel / Effect 構成を維持しています。テキスト入力、キャラクター・読み上げスタイル選択、速度変更、音声再生、WAV 保存に対応する設計です。
+Windows Reactor 0.100.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。元の ViewModel / Effect 構成を維持しています。テキスト入力、キャラクター・読み上げスタイル選択、速度・音高・抑揚・音量の変更、音声再生、WAV 保存に対応する設計です。
 
 従来の self-contained 版は CI #8 でデバッグ・リリースビルド、単体テスト6件、配布アーティファクト生成に成功しました。GUI の実機動作は未確認です。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認してください。
 
