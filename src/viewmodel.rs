@@ -22,7 +22,7 @@ pub enum Effect {
         settings: SynthesisSettings,
     },
     SaveWav { wav: Arc<Vec<u8>> },
-    SaveProject { project: Project, path: PathBuf },
+    SaveProject { project: Project, path: PathBuf, expected: Option<Vec<u8>> },
     OpenProject { path: PathBuf },
     Export { engine: Arc<SynthEngine>, project: Project, directory: PathBuf },
 }
@@ -44,6 +44,8 @@ pub struct ViewModel {
     pub voice_name: String,
     pub file_name: String,
     pub project_path: String,
+    pub saved_path: Option<PathBuf>,
+    pub saved_bytes: Option<Vec<u8>>,
     pub dirty: bool,
     pub alarm_draft: Option<Alarm>,
     pub schedule_view: bool,
@@ -69,6 +71,8 @@ impl ViewModel {
                 voice_name: String::new(),
                 file_name: format!("voice_{}.wav", Uuid::new_v4().simple()),
                 project_path: String::new(),
+                saved_path: None,
+                saved_bytes: None,
                 dirty: false,
                 alarm_draft: None,
                 schedule_view: false,
@@ -182,7 +186,7 @@ impl ViewModel {
             self.last_wav = None;
         }
     }
-    pub fn new_voice(&mut self) {
+    fn reset_voice(&mut self) {
         self.selected_voice = None;
         self.voice_name.clear();
         self.file_name = format!("voice_{}.wav", Uuid::new_v4().simple());
@@ -190,6 +194,26 @@ impl ViewModel {
         self.overrides = SynthesisOverrides::default();
         self.sync_style();
         self.last_wav = None;
+    }
+    pub fn new_voice(&mut self) {
+        if self.busy { return; }
+        self.reset_voice();
+        let id = Uuid::new_v4();
+        self.selected_voice = Some(id);
+        self.voice_name = "新しい音声".into();
+        let settings = self.effective_settings();
+        self.project.voices.push(Voice { id, name: self.voice_name.clone(), text: String::new(), style_id: settings.style_id, speed: settings.speed, file_name: self.file_name.clone(), overrides: Some(self.overrides) });
+        self.dirty = true;
+    }
+    pub fn sync_voice_text(&mut self) {
+        if let Some(v) = self.project.voices.iter_mut().find(|v| Some(v.id) == self.selected_voice) {
+            if v.name != self.voice_name || v.text != self.text || v.file_name != self.file_name {
+                v.name = self.voice_name.clone();
+                v.text = self.text.clone();
+                v.file_name = self.file_name.clone();
+                self.dirty = true;
+            }
+        }
     }
     pub fn apply_voice(&mut self, duplicate: bool) {
         if !self.current_styles().iter().any(|s| s.id == self.selected_style) {
@@ -200,7 +224,6 @@ impl ViewModel {
             file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: Some(self.overrides) };
         let mut candidate = self.project.clone();
         if let Some(existing) = candidate.voices.iter_mut().find(|x| x.id == id) { *existing = v.clone(); } else { candidate.voices.push(v.clone()); }
-        if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
         self.project = candidate;
         self.selected_voice = Some(id);
         self.file_name = v.file_name;
@@ -214,7 +237,7 @@ impl ViewModel {
             }
             self.project.voices.retain(|v| v.id != id);
             self.dirty = true;
-            self.new_voice();
+            self.reset_voice();
         }
     }
     pub fn move_voice(&mut self, delta: isize) {
@@ -230,28 +253,37 @@ impl ViewModel {
         self.project = Project::new();
         self.alarm_draft = None;
         self.project_path.clear();
-        self.new_voice();
+        self.saved_path = None;
+        self.saved_bytes = None;
+        self.reset_voice();
     }
     pub fn save_project(&mut self) -> Option<Effect> {
+        self.sync_voice_text();
         if self.busy || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "新しい保存先パスを入力してください".into(); return None; }
+        let path = PathBuf::from(self.project_path.trim());
+        let expected = if self.saved_path.as_ref() == Some(&path) { self.saved_bytes.clone() } else { None };
         self.busy = true;
-        Some(Effect::SaveProject { project: self.project.clone(), path: PathBuf::from(self.project_path.trim()) })
+        Some(Effect::SaveProject { project: self.project.clone(), path, expected })
     }
     pub fn open_project(&mut self) -> Option<Effect> {
         if self.busy || self.dirty || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "保存済みプロジェクトのパスを入力してください（未保存の変更は先に保存）".into(); return None; }
         self.busy = true;
         Some(Effect::OpenProject { path: PathBuf::from(self.project_path.trim()) })
     }
-    pub fn project_opened(&mut self, project: Project) {
+    pub fn project_opened(&mut self, project: Project, path: PathBuf, bytes: Vec<u8>) {
+        self.project_path = path.display().to_string();
+        self.saved_path = Some(path);
+        self.saved_bytes = Some(bytes);
         self.project = project;
         self.alarm_draft = None;
         self.busy = false;
         self.dirty = false;
-        self.new_voice();
+        self.reset_voice();
         if let Some(id) = self.project.voices.first().map(|v| v.id) { self.select_voice(id); }
         self.status = "プロジェクトを開きました".into();
     }
     pub fn export_project(&mut self) -> Option<Effect> {
+        self.sync_voice_text();
         if self.busy || self.project.voices.is_empty() { return None; }
         if self.alarm_pending() { self.status = "先にアラーム編集を反映してください".into(); return None; }
         let engine = self.engine.clone()?;
@@ -288,10 +320,10 @@ impl ViewModel {
         let initial = self.characters.iter()
             .find(|c| c.name == "ずんだもん")
             .or_else(|| self.characters.first());
-        if let Some(character) = initial {
+        if self.saved_path.is_none() { if let Some(character) = initial {
             self.selected_character = character.name.clone();
             self.project.synthesis_defaults.style_id = default_style_id(&character.styles);
-        }
+        } }
         self.sync_style();
         self.engine = Some(engine);
         self.status = "準備完了".to_string();
@@ -331,6 +363,7 @@ impl ViewModel {
     pub fn on_text_changed(&mut self, text: String) {
         if self.text != text { self.last_wav = None; }
         self.text = text;
+        self.sync_voice_text();
     }
 
     pub fn on_character_selected(&mut self, name: &str) {
@@ -340,7 +373,7 @@ impl ViewModel {
         }
     }
     pub fn on_style_selected(&mut self, id: u32) {
-        if self.current_styles().iter().any(|s| s.id == id) { self.set_voice_style(Some(id), false); }
+        if self.selected_style != id && self.current_styles().iter().any(|s| s.id == id) { self.set_voice_style(Some(id), false); }
     }
     pub fn on_speed_changed(&mut self, value: Option<f64>) {
         if value.is_some() { self.set_parameter(Parameter::Speed, value, false); }

@@ -3,6 +3,7 @@
 mod engine;
 mod playback;
 mod project;
+mod preferences;
 mod viewmodel;
 
 use std::sync::Arc;
@@ -42,8 +43,9 @@ enum Message {
     SaveProject,
     OpenProject,
     ExportProject,
-    ProjectSaved(String),
-    ProjectOpened(project::Project),
+    ProjectSaved(std::path::PathBuf, Vec<u8>),
+    ProjectOpened(project::Project, std::path::PathBuf, Vec<u8>),
+    RestoreFailed(String),
     ShowSchedule(bool),
     AlarmSelected(Option<uuid::Uuid>),
     NewAlarm,
@@ -88,15 +90,19 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
                 }
             });
         }
-        Effect::SaveProject { project, path } => {
-            _ = context.spawn_background(move |_| match project.save(&path) {
-                Ok(()) => Message::ProjectSaved(path.display().to_string()),
+        Effect::SaveProject { project, path, expected } => {
+            _ = context.spawn_background(move |_| match (|| -> anyhow::Result<Vec<u8>> {
+                match expected { Some(bytes) => project.save_existing(&path, &bytes)?, None => project.save(&path)? }
+                let bytes = std::fs::read(&path)?;
+                Ok(bytes)
+            })() {
+                Ok(bytes) => Message::ProjectSaved(path, bytes),
                 Err(e) => Message::SaveFailed(format!("{e:#}")),
             });
         }
         Effect::OpenProject { path } => {
-            _ = context.spawn_background(move |_| match project::Project::load(&path) {
-                Ok(p) => Message::ProjectOpened(p),
+            _ = context.spawn_background(move |_| match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| Ok((project::Project::decode(&bytes)?, bytes))) {
+                Ok((p, bytes)) => Message::ProjectOpened(p, path, bytes),
                 Err(e) => Message::SaveFailed(format!("{e:#}")),
             });
         }
@@ -130,7 +136,15 @@ impl Component for VoiceApp {
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
-            Message::EngineReady(engine) => self.vm.on_engine_ready(engine),
+            Message::EngineReady(engine) => {
+                self.vm.on_engine_ready(engine);
+                self.vm.busy = true;
+                _ = context.spawn_background(|_| match preferences::restore() {
+                    Ok(Some((p, path, bytes))) => Message::ProjectOpened(p, path, bytes),
+                    Ok(None) => Message::RestoreFailed(String::new()),
+                    Err(e) => Message::RestoreFailed(format!("{e:#}")),
+                });
+            },
             Message::EngineFailed(err) => self.vm.on_engine_failed(err),
             Message::TextChanged(text) => self.vm.on_text_changed(text),
             Message::CharacterSelected(Some(name)) => self.vm.on_character_selected(&name),
@@ -157,8 +171,8 @@ impl Component for VoiceApp {
             Message::SaveFailed(err) => self.vm.on_save_failed(err),
             Message::VoiceSelected(Some(id)) => self.vm.select_voice(id),
             Message::VoiceSelected(None) => {},
-            Message::VoiceName(v) => self.vm.voice_name = v,
-            Message::FileName(v) => self.vm.file_name = v,
+            Message::VoiceName(v) => { self.vm.voice_name = v; self.vm.sync_voice_text(); },
+            Message::FileName(v) => { self.vm.file_name = v; self.vm.sync_voice_text(); },
             Message::ProjectName(v) => { if self.vm.project.name != v { self.vm.project.name = v; self.vm.dirty = true; } },
             Message::ProjectPath(v) => self.vm.project_path = v,
             Message::NewVoice => self.vm.new_voice(),
@@ -170,8 +184,18 @@ impl Component for VoiceApp {
             Message::SaveProject => { if let Some(e) = self.vm.save_project() { run_effect(context, e); } },
             Message::OpenProject => { if let Some(e) = self.vm.open_project() { run_effect(context, e); } },
             Message::ExportProject => { if let Some(e) = self.vm.export_project() { run_effect(context, e); } },
-            Message::ProjectSaved(path) => { self.vm.dirty = false; self.vm.on_saved(path); },
-            Message::ProjectOpened(p) => self.vm.project_opened(p),
+            Message::ProjectSaved(path, bytes) => {
+                self.vm.saved_path = Some(path.clone());
+                self.vm.saved_bytes = Some(bytes);
+                self.vm.dirty = false;
+                self.vm.on_saved(path.display().to_string());
+                if let Err(e) = preferences::remember(&path) { self.vm.status.push_str(&format!("（復元情報保存失敗: {e}）")); }
+            },
+            Message::ProjectOpened(p, path, bytes) => {
+                self.vm.project_opened(p, path.clone(), bytes);
+                if let Err(e) = preferences::remember(&path) { self.vm.status.push_str(&format!("（復元情報保存失敗: {e}）")); }
+            },
+            Message::RestoreFailed(e) => { self.vm.busy = false; self.vm.status = if e.is_empty() { "準備完了".into() } else { format!("前回のプロジェクトを復元できません: {e}") }; },
             Message::ShowSchedule(v) => self.vm.schedule_view = v,
             Message::AlarmSelected(Some(id)) => self.vm.select_alarm(id),
             Message::AlarmSelected(None) => {},
@@ -237,16 +261,16 @@ impl Component for VoiceApp {
                         StackPanel::new().spacing(5.0).children((
                             TextBlock::new().text("プロジェクト"),
                             TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
-                            TextBox::new().text(vm.project_path.clone()).placeholder_text("プロジェクトJSONのパス（保存は新規ファイル）").is_enabled(interactive).on_text_changed(context.callback(Message::ProjectPath)),
+                            TextBox::new().text(vm.project_path.clone()).placeholder_text("プロジェクトJSONのパス").is_enabled(interactive).on_text_changed(context.callback(Message::ProjectPath)),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                                 Button::new().is_enabled(interactive && !vm.dirty).on_click(context.message(Message::NewProject)).content("新規"),
                                 Button::new().is_enabled(interactive && !vm.dirty).on_click(context.message(Message::OpenProject)).content("開く"),
-                                Button::new().is_enabled(interactive).on_click(context.message(Message::SaveProject)).content("名前を付けて保存"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::SaveProject)).content("保存（同じパスは上書き）"),
                             )),
                             TextBlock::new().text(format!("音声一覧（{}件）{}", vm.project.voices.len(), if vm.dirty { "・未保存" } else { "" })),
                             ComboBox::new().items_source(voice_labels).selected_index(voice_index).placeholder_text("音声を選択").horizontal_alignment(HorizontalAlignment::Stretch).is_enabled(interactive).on_selection_changed(context.callback(move |i: Option<usize>| Message::VoiceSelected(i.and_then(|i| voice_ids.get(i).copied())))),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                                Button::new().is_enabled(interactive).on_click(context.message(Message::NewVoice)).content("追加用入力"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::NewVoice)).content("音声追加"),
                                 Button::new().is_enabled(interactive && vm.selected_voice.is_some()).on_click(context.message(Message::DuplicateVoice)).content("複製"),
                                 Button::new().is_enabled(interactive && vm.selected_voice.is_some()).on_click(context.message(Message::DeleteVoice)).content("削除"),
                                 Button::new().is_enabled(interactive).on_click(context.message(Message::MoveVoice(-1))).content("↑"),
@@ -303,7 +327,6 @@ impl Component for VoiceApp {
                                     .content("WAV保存"),
                             )),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                            Button::new().is_enabled(interactive).on_click(context.message(Message::ApplyVoice)).content("音声一覧に反映"),
                             Button::new().is_enabled(interactive && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)).content("WAV・Voice Clock Pack 一括出力"),
                         )),
                     )),
