@@ -10,5 +10,8 @@ typed_floats = "1"
 rodio = "0.20"
 anyhow = "1"
 
-[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false }
 tempfile = "3"
