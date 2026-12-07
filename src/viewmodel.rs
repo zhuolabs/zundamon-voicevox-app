@@ -365,7 +365,8 @@ impl ViewModel {
     }
 
     pub fn on_engine_failed(&mut self, err: String) {
-        self.status = format!("エンジン読み込み失敗: {err}");
+        // Project editing remains available; the shell displays this error separately.
+        let _ = err;
     }
 
     pub fn on_speak_done(&mut self, wav: Vec<u8>) {

@@ -59,7 +59,6 @@ enum Message {
     ExportFinished(Result<PathBuf, String>),
     ProjectSaved(std::path::PathBuf, Vec<u8>),
     ProjectOpened(project::Project, std::path::PathBuf, Vec<u8>),
-    RestoreFailed(String),
     ShowSchedule(bool),
     AlarmSelected(Option<uuid::Uuid>),
     NewAlarm,
@@ -88,11 +87,24 @@ struct VoiceApp {
     close_state: Arc<close_guard::CloseState>,
     engine_progress: Arc<std::sync::Mutex<String>>,
     engine_preparing: bool,
+    synthesis_active: bool,
+    tick_pending: bool,
+    synthesis_progress: Arc<std::sync::Mutex<String>>,
     restore_pending: bool,
     prewarm_started: bool,
 }
 
 impl VoiceApp {
+    fn ensure_tick(&mut self, context: &ComponentContext<Self>) {
+        if !self.tick_pending && (self.engine_preparing || self.synthesis_active) {
+            self.tick_pending = true;
+            engine_tick(context);
+        }
+    }
+    fn start_synthesis(&mut self) {
+        self.synthesis_active = true;
+        set_progress(&self.synthesis_progress, "音声合成の準備中…".into());
+    }
     fn try_prewarm(&mut self, context: &ComponentContext<Self>) {
         if self.restore_pending || self.prewarm_started { return; }
         let Some(engine) = self.vm.engine() else { return; };
@@ -148,7 +160,7 @@ impl VoiceApp {
 fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Arc<std::sync::Mutex<String>>) {
     match effect {
         Effect::LoadEngine => {
-            _ = context.spawn_background(|_| match SynthEngine::scan(|s| set_progress(&progress, s)) {
+            _ = context.spawn_background(move |_| match SynthEngine::scan(|s| set_progress(&progress, s)) {
                 Ok(engine) => Message::EngineReady(Arc::new(engine)),
                 Err(err) => Message::EngineFailed(format!("{err:#}")),
             });
@@ -157,6 +169,7 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Ar
             _ = context.spawn_background(move |_| {
                 match engine.synthesize_with_progress(&text, settings, |s| set_progress(&progress, s)) {
                     Ok(wav) => {
+                        set_progress(&progress, "再生中…".into());
                         if let Err(err) = playback::play_wav(wav.clone()) {
                             return Message::PlaybackFailed(wav, format!("{err:#}"));
                         }
@@ -231,9 +244,10 @@ impl Component for VoiceApp {
         _ = context.spawn_background(|_| Message::StartupRestored(preferences::restore().map_err(|e| format!("{e:#}"))));
         engine_tick(context);
         let close_state = Arc::new(close_guard::CloseState::default());
+        close_state.update(false, true);
         let state = close_state.clone();
         context.run_window(move |window| Message::CloseGuardInstalled(close_guard::install(window.as_raw(), state)));
-        Self { vm, after_save: None, close_state, engine_progress, engine_preparing: true, restore_pending: true, prewarm_started: false }
+        Self { vm, after_save: None, close_state, engine_progress, engine_preparing: true, restore_pending: true, prewarm_started: false, synthesis_active: false, tick_pending: true, synthesis_progress: Arc::new(std::sync::Mutex::new(String::new())) }
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
@@ -261,9 +275,7 @@ impl Component for VoiceApp {
                 }
                 self.try_prewarm(context);
             },
-            Message::EngineTick => {
-                engine_tick(context);
-            },
+            Message::EngineTick => { self.tick_pending = false; },
             Message::PrewarmDone(result) => {
                 self.engine_preparing = false;
                 set_progress(&self.engine_progress, match result {
@@ -281,12 +293,13 @@ impl Component for VoiceApp {
             Message::ShowDefaults(v) => self.vm.defaults_view = v,
             Message::Speak => {
                 if let Some(effect) = self.vm.on_speak() {
-                    run_effect(context, effect, self.engine_progress.clone());
+                    self.start_synthesis();
+                    run_effect(context, effect, self.synthesis_progress.clone());
                 }
             }
-            Message::SpeakDone(wav) => self.vm.on_speak_done(wav),
-            Message::SpeakFailed(err) => self.vm.on_speak_failed(err),
-            Message::PlaybackFailed(wav, err) => self.vm.on_playback_failed(wav, err),
+            Message::SpeakDone(wav) => { self.synthesis_active = false; self.vm.on_speak_done(wav); },
+            Message::SpeakFailed(err) => { self.synthesis_active = false; self.vm.on_speak_failed(err); },
+            Message::PlaybackFailed(wav, err) => { self.synthesis_active = false; self.vm.on_playback_failed(wav, err); },
             Message::Save => {
                 if let Some(effect) = self.vm.on_save() {
                     run_effect(context, effect, self.engine_progress.clone());
@@ -355,7 +368,8 @@ impl Component for VoiceApp {
                 match result {
                     Ok(Some(dir)) => {
                         if let Some(e) = self.vm.export_project(dir) {
-                            run_effect(context, e, self.engine_progress.clone());
+                            self.start_synthesis();
+                            run_effect(context, e, self.synthesis_progress.clone());
                             if let Some(control) = self.vm.export_control.clone() { export_tick(context, control); }
                         }
                     },
@@ -376,6 +390,7 @@ impl Component for VoiceApp {
                 }
             },
             Message::ExportFinished(result) => {
+                self.synthesis_active = false;
                 self.vm.export_control = None;
                 match result {
                     Ok(path) => self.vm.on_saved(path.display().to_string()),
@@ -395,7 +410,6 @@ impl Component for VoiceApp {
                 self.vm.project_opened(p, path.clone(), bytes);
                 if let Err(e) = preferences::remember(&path) { self.vm.status.push_str(&format!("（復元情報保存失敗: {e}）")); }
             },
-            Message::RestoreFailed(e) => { self.vm.busy = false; self.vm.status = if e.is_empty() { "準備完了".into() } else { format!("前回のプロジェクトを復元できません: {e}") }; },
             Message::ShowSchedule(v) => self.vm.schedule_view = v,
             Message::AlarmSelected(Some(id)) => self.vm.select_alarm(id),
             Message::AlarmSelected(None) => {},
@@ -414,15 +428,18 @@ impl Component for VoiceApp {
             Message::AlarmDay(day, choice) => self.vm.change_day(day, choice),
             Message::PreviewDay(day) => {
                 if let Some(Effect::SynthesizePlay { engine, text, settings }) = self.vm.preview_alarm(day) {
-                    _ = context.spawn_background(move |_| match engine.synthesize_settings(&text, settings).and_then(playback::play_wav) {
+                    self.start_synthesis();
+                    let progress = self.synthesis_progress.clone();
+                    _ = context.spawn_background(move |_| match engine.synthesize_with_progress(&text, settings, |s| set_progress(&progress, s)).and_then(|wav| { set_progress(&progress, "再生中…".into()); playback::play_wav(wav) }) {
                         Ok(()) => Message::PreviewDone,
                         Err(e) => Message::PreviewFailed(format!("{e:#}")),
                     });
                 }
             },
-            Message::PreviewDone => { self.vm.busy = false; self.vm.status = "試聴完了".into(); },
-            Message::PreviewFailed(e) => self.vm.on_speak_failed(e),
+            Message::PreviewDone => { self.synthesis_active = false; self.vm.busy = false; self.vm.status = "試聴完了".into(); },
+            Message::PreviewFailed(e) => { self.synthesis_active = false; self.vm.on_speak_failed(e); },
         }
+        self.ensure_tick(context);
         self.close_state.update(self.vm.has_unsaved_changes(), self.vm.busy);
     }
 
@@ -432,7 +449,7 @@ impl Component for VoiceApp {
         let vm = &self.vm;
         let interactive = !vm.busy;
         let editing = interactive && vm.selected_voice.is_some();
-        let progress = self.engine_progress.lock().map(|s| s.clone()).unwrap_or_default();
+        let progress = if self.synthesis_active { &self.synthesis_progress } else { &self.engine_progress }.lock().map(|s| s.clone()).unwrap_or_default();
         if vm.schedule_view { return schedule_view(vm, context, &progress); }
         if vm.defaults_view { return defaults_view(vm, context, &progress); }
         let character_names: Vec<String> = vm.characters.iter()
@@ -609,7 +626,7 @@ fn synthesis_parameters(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, com
 }
 
 fn defaults_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, progress: &str) -> View {
-    let active = vm.ready() && !vm.busy;
+    let active = !vm.busy;
     let ids: Vec<u32> = vm.characters.iter().flat_map(|c| c.styles.iter().map(|s| s.id)).collect();
     let labels: Vec<String> = vm.characters.iter().flat_map(|c| c.styles.iter().map(move |s| format!("{} — {}", c.name, s.name))).collect();
     let selected = ids.iter().position(|id| *id == vm.project.synthesis_defaults.style_id);
