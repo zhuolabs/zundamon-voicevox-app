@@ -21,7 +21,7 @@
 - [ ] 設計書の最終整合、全受入条件の実機検証、最終CI、正式Release ZIP。
 - Android Voice Clock は対象外。
 
-チェック済みは当該コード/CIの到達点を意味し、実機受入完了とは異なる。R1/P1/V1/V2/S1/E1/U1/U2/Q1 の全条件を満たすまで正式リリースしない。
+チェック済みは当該コード/CIの到達点を意味し、実機受入完了とは異なる。R1/P1/V1/V2/S1/E1/U1/U2/Q1 の全条件を満たした時点で v1.0 を正式リリースする。
 
 
 ## 最新のWindows CIと実機受入
@@ -29,3 +29,5 @@
 コミット `87664c7` の [Windows CI #36](https://github.com/zhuolabs/zundamon-voicevox-app/actions/runs/47855019466) でデバッグ・リリースビルド、テスト21件、配布用アーティファクト生成が成功。VOICEVOXの実音声テスト1件はスキップ。保存処理は、今回書き込んだ内容を次回の上書き確認に使用するよう修正済み。
 
 実機の受入記録は [FIRST_RUN_TESTS.md](../FIRST_RUN_TESTS.md) に従い、Windows 11 x64、GPU・ドライバー、Windows App Runtime、VVM件数と測定条件を添えて残す。UI、実音声、起動・試聴の計測結果がそろった段階で正式リリースの判定を行う。
+
+[v0.9.0](https://github.com/zhuolabs/zundamon-voicevox-app/releases/tag/v0.9.0) は Windows CI で作成した検証用プレビュー。実機受入は上記のとおり v1.0 に向けて実施する。

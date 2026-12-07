@@ -2,11 +2,11 @@
 
 Windows Reactor 0.101.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。複数の音声素材と曜日別アラームを編集し、WAV と Voice Clock Pack v2 を一括出力する Windows アプリです。Android 側の再生アプリは別プロジェクトです。
 
-v1.0 開発中。実機確認・正式リリース前です。承認済みの [仕様](docs/requirements-v1.0.md)、[進捗](docs/roadmap.md)、[使用説明書](USER_GUIDE.md) を参照してください。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認できます。
+[v0.9.0 プレビュー](https://github.com/zhuolabs/zundamon-voicevox-app/releases/tag/v0.9.0) は Windows CI 検証済みです。Windows 11 実機での操作・音声合成・再生は未確認です。承認済みの [仕様](docs/requirements-v1.0.md)、[進捗](docs/roadmap.md)、[使用説明書](USER_GUIDE.md) を参照してください。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認できます。
 
 ## 初回セットアップ（DirectML版）
 
-1. [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) の成功した Windows build and verification の実行結果から、Artifacts の `zundamon-voicevox-app-windows-x64` をダウンロードし、ZIP を展開します。
+1. [GitHub Releases](https://github.com/zhuolabs/zundamon-voicevox-app/releases/tag/v0.9.0) から `Voice-Clock-Studio-0.9.0-windows-x64.zip` をダウンロードし、展開します。
 2. VOICEVOX Core **0.17.1** の公式ダウンローダーを用意します。配布 ZIP の `download.exe` を使えます。別途入手する場合は [公式リリース](https://github.com/VOICEVOX/voicevox_core/releases/tag/0.17.1) の [download-windows-x64.exe](https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/download-windows-x64.exe) を取得し、アプリ EXE と同じフォルダに `download.exe` という名前で置きます。
 3. アプリ EXE のあるフォルダでコマンドプロンプトを開き、以下を実行します（PowerShell でも可）。
 
