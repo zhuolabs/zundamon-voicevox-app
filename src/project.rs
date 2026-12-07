@@ -1,7 +1,7 @@
 //! Project persistence and export, independent of Windows UI.
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashSet}, fs, io::Write, path::{Path, PathBuf}};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -13,19 +13,86 @@ pub struct Voice {
     pub speed: f64,
     pub file_name: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackMode { Once, RepeatUntilStopped }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alarm {
+    pub id: Uuid,
+    pub name: String,
+    pub time: String,
+    pub weekdays: Vec<u8>,
+    pub voice_id: Uuid,
+    pub enabled: bool,
+    pub playback_mode: PlaybackMode,
+    pub volume: u8,
+    #[serde(default, deserialize_with = "read_overrides")]
+    pub weekday_voice_ids: BTreeMap<String, Uuid>,
+}
+fn read_overrides<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<String, Uuid>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<String, Uuid>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("unique weekday keys") }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = m.next_entry::<String, Uuid>()? {
+                if out.insert(k, v).is_some() { return Err(serde::de::Error::custom("duplicate weekday override")); }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Visitor)
+}
+impl Alarm {
+    pub fn new(voice_id: Uuid) -> Self {
+        Self { id: Uuid::new_v4(), name: String::new(), time: "06:30".into(), weekdays: (1..=7).collect(), voice_id, enabled: true, playback_mode: PlaybackMode::Once, volume: 100, weekday_voice_ids: BTreeMap::new() }
+    }
+    pub fn effective_voice(&self, day: u8) -> Option<Uuid> {
+        if !self.enabled || !self.weekdays.contains(&day) { return None; }
+        Some(self.weekday_voice_ids.get(&day.to_string()).copied().unwrap_or(self.voice_id))
+    }
+    pub fn references(&self, id: Uuid) -> bool {
+        self.voice_id == id || self.weekday_voice_ids.values().any(|v| *v == id)
+    }
+    pub fn set_day(&mut self, day: u8, choice: DayChoice) {
+        if !(1..=7).contains(&day) { return; }
+        self.weekday_voice_ids.remove(&day.to_string());
+        self.weekdays.retain(|d| *d != day);
+        if choice != DayChoice::Off { self.weekdays.push(day); self.weekdays.sort_unstable(); }
+        if let DayChoice::Voice(id) = choice { self.weekday_voice_ids.insert(day.to_string(), id); }
+    }
+    pub fn day_choice(&self, day: u8) -> DayChoice {
+        if !self.weekdays.contains(&day) { DayChoice::Off }
+        else if let Some(id) = self.weekday_voice_ids.get(&day.to_string()) { DayChoice::Voice(*id) }
+        else { DayChoice::Default }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DayChoice { Off, Default, Voice(Uuid) }
+
+fn valid_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5 && b[2] == b':' && [0,1,3,4].iter().all(|i| b[*i].is_ascii_digit())
+        && (b[0]-b'0')*10+b[1]-b'0' < 24 && (b[3]-b'0')*10+b[4]-b'0' < 60
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub version: u32,
     pub id: Uuid,
     pub name: String,
     pub voices: Vec<Voice>,
+    #[serde(default)]
+    pub alarms: Vec<Alarm>,
 }
 impl Project {
     pub fn new() -> Self {
-        Self { version: 1, id: Uuid::new_v4(), name: "新規プロジェクト".into(), voices: vec![] }
+        Self { version: 2, id: Uuid::new_v4(), name: "新規プロジェクト".into(), voices: vec![], alarms: vec![] }
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == 1, "未対応のプロジェクト形式");
+        ensure!(self.version == 2, "未対応のプロジェクト形式");
         ensure!(!self.id.is_nil() && !self.name.trim().is_empty(), "プロジェクト名またはIDが不正です");
         let (mut ids, mut names) = (HashSet::new(), HashSet::new());
         for v in &self.voices {
@@ -35,10 +102,22 @@ impl Project {
             ensure!(safe_name(&v.file_name), "不正なWAVファイル名: {}", v.file_name);
             ensure!(names.insert(v.file_name.to_ascii_lowercase()), "ファイル名が重複しています: {}", v.file_name);
         }
+        let mut alarm_ids = HashSet::new();
+        for alarm in &self.alarms {
+            ensure!(!alarm.id.is_nil() && alarm_ids.insert(alarm.id), "アラームIDが重複または不正です");
+            ensure!(!alarm.name.trim().is_empty() && valid_time(&alarm.time), "アラーム名と時刻（HH:mm）を確認してください");
+            ensure!(alarm.volume <= 100 && ids.contains(&alarm.voice_id), "音量または基本音声が不正です");
+            let days: HashSet<_> = alarm.weekdays.iter().copied().collect();
+            ensure!(!days.is_empty() && days.len() == alarm.weekdays.len() && days.iter().all(|d| (1..=7).contains(d)), "曜日の指定が不正です");
+            for (day, voice) in &alarm.weekday_voice_ids {
+                ensure!(days.iter().any(|d| d.to_string() == *day) && ids.contains(voice), "曜日別音声の参照が不正です");
+            }
+        }
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let project: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        let mut project: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        if project.version == 1 && project.alarms.is_empty() { project.version = 2; }
         project.validate()?;
         Ok(project)
     }
@@ -71,13 +150,13 @@ pub fn export(project: &Project, directory: &Path, mut synthesize: impl FnMut(&V
     let root = stage.path().join("export");
     fs::create_dir(&root)?;
     fs::create_dir(root.join("voices"))?;
-    let mut zip = zip::ZipWriter::new(fs::File::create(root.join("voices.voicepack.zip"))?);
+    let mut zip = zip::ZipWriter::new(fs::File::create(root.join("schedule.voiceclock.zip"))?);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let entries: Vec<_> = project.voices.iter().map(|v| serde_json::json!({
         "id": v.id, "name": v.name, "text": v.text, "file": format!("voices/{}", v.file_name),
         "style_id": v.style_id, "speed": v.speed
     })).collect();
-    let manifest = serde_json::json!({"version":1,"project_id":project.id,"name":project.name,"voices":entries,"credits":credits});
+    let manifest = serde_json::json!({"version":2,"project_id":project.id,"name":project.name,"voices":entries,"alarms":project.alarms,"credits":credits});
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     zip.start_file("manifest.json", options)?;
     zip.write_all(&manifest_bytes)?;
@@ -105,6 +184,34 @@ mod tests {
         let mut p = Project::new();
         p.voices.push(Voice { id: Uuid::new_v4(), name: "起床".into(), text: "起きるのだ".into(), style_id: 3, speed: 1.0, file_name: "wake.wav".into() });
         p
+    }
+    #[test]
+    fn weekday_resolution_and_validation() -> Result<()> {
+        let mut p = sample();
+        let base = p.voices[0].id;
+        let mut v = p.voices[0].clone();
+        v.id = Uuid::new_v4(); v.file_name = "monday.wav".into();
+        let monday = v.id; p.voices.push(v);
+        let mut alarm = Alarm::new(base); alarm.name = "起床".into();
+        alarm.set_day(1, DayChoice::Voice(monday));
+        alarm.set_day(7, DayChoice::Off);
+        assert_eq!(alarm.effective_voice(1), Some(monday));
+        assert_eq!(alarm.effective_voice(2), Some(base));
+        assert_eq!(alarm.effective_voice(7), None);
+        p.alarms.push(alarm.clone()); p.validate()?;
+        p.alarms[0].enabled = false;
+        assert_eq!(p.alarms[0].effective_voice(1), None);
+        p.voices.pop(); assert!(p.validate().is_err());
+        Ok(())
+    }
+    #[test]
+    fn invalid_time_and_duplicate_override() {
+        for t in ["24:00", "12:60", "6:30", "ab:cd", "06:3"] { assert!(!valid_time(t)); }
+        assert!(valid_time("23:59"));
+        let id = Uuid::new_v4();
+        let json = format!(r#"{{"1":"{id}","1":"{id}"}}"#);
+        let mut de = serde_json::Deserializer::from_str(&json);
+        assert!(read_overrides(&mut de).is_err());
     }
     #[test]
     fn round_trip_and_no_overwrite() -> Result<()> {
@@ -143,7 +250,7 @@ mod tests {
         wav[..4].copy_from_slice(b"RIFF");
         wav[8..12].copy_from_slice(b"WAVE");
         let dest = export(&p, dir.path(), |_| Ok(wav.clone()), &["VOICEVOX:ずんだもん".into()])?;
-        let mut zip = zip::ZipArchive::new(fs::File::open(dest.join("voices.voicepack.zip"))?)?;
+        let mut zip = zip::ZipArchive::new(fs::File::open(dest.join("schedule.voiceclock.zip"))?)?;
         assert_eq!(zip.len(), 2);
         assert_eq!(zip.by_name("voices/wake.wav")?.size(), 44);
         assert_eq!(fs::read(dest.join("voices/wake.wav"))?, wav);
