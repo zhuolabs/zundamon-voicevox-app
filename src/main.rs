@@ -2,6 +2,7 @@
 
 mod engine;
 mod playback;
+mod project;
 mod viewmodel;
 
 use std::sync::Arc;
@@ -24,6 +25,22 @@ enum Message {
     Save,
     Saved(String),
     SaveFailed(String),
+    VoiceSelected(Option<uuid::Uuid>),
+    VoiceName(String),
+    FileName(String),
+    ProjectName(String),
+    ProjectPath(String),
+    NewVoice,
+    ApplyVoice,
+    DuplicateVoice,
+    DeleteVoice,
+    MoveVoice(isize),
+    NewProject,
+    SaveProject,
+    OpenProject,
+    ExportProject,
+    ProjectSaved(String),
+    ProjectOpened(project::Project),
 }
 
 struct VoiceApp {
@@ -49,6 +66,27 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
                         Message::SpeakDone(wav)
                     }
                     Err(err) => Message::SpeakFailed(format!("{err:#}")),
+                }
+            });
+        }
+        Effect::SaveProject { project, path } => {
+            _ = context.spawn_background(move |_| match project.save(&path) {
+                Ok(()) => Message::ProjectSaved(path.display().to_string()),
+                Err(e) => Message::SaveFailed(format!("{e:#}")),
+            });
+        }
+        Effect::OpenProject { path } => {
+            _ = context.spawn_background(move |_| match project::Project::load(&path) {
+                Ok(p) => Message::ProjectOpened(p),
+                Err(e) => Message::SaveFailed(format!("{e:#}")),
+            });
+        }
+        Effect::Export { engine, project, directory } => {
+            _ = context.spawn_background(move |_| {
+                let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
+                match project::export(&project, &directory, |v| engine.synthesize(&v.text, v.style_id, v.speed), &credits) {
+                    Ok(path) => Message::Saved(path.display().to_string()),
+                    Err(e) => Message::SaveFailed(format!("{e:#}")),
                 }
             });
         }
@@ -95,12 +133,29 @@ impl Component for VoiceApp {
             }
             Message::Saved(path) => self.vm.on_saved(path),
             Message::SaveFailed(err) => self.vm.on_save_failed(err),
+            Message::VoiceSelected(Some(id)) => self.vm.select_voice(id),
+            Message::VoiceSelected(None) => {},
+            Message::VoiceName(v) => self.vm.voice_name = v,
+            Message::FileName(v) => self.vm.file_name = v,
+            Message::ProjectName(v) => { if self.vm.project.name != v { self.vm.project.name = v; self.vm.dirty = true; } },
+            Message::ProjectPath(v) => self.vm.project_path = v,
+            Message::NewVoice => self.vm.new_voice(),
+            Message::ApplyVoice => self.vm.apply_voice(false),
+            Message::DuplicateVoice => self.vm.apply_voice(true),
+            Message::DeleteVoice => self.vm.delete_voice(),
+            Message::MoveVoice(d) => self.vm.move_voice(d),
+            Message::NewProject => self.vm.new_project(),
+            Message::SaveProject => { if let Some(e) = self.vm.save_project() { run_effect(context, e); } },
+            Message::OpenProject => { if let Some(e) = self.vm.open_project() { run_effect(context, e); } },
+            Message::ExportProject => { if let Some(e) = self.vm.export_project() { run_effect(context, e); } },
+            Message::ProjectSaved(path) => { self.vm.dirty = false; self.vm.on_saved(path); },
+            Message::ProjectOpened(p) => self.vm.project_opened(p),
         }
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
-        context.window_title("VOICEVOX 音声合成");
-        context.window_visuals(WindowVisuals::new().client_size(480.0, 420.0));
+        context.window_title("Voice Studio");
+        context.window_visuals(WindowVisuals::new().client_size(650.0, 780.0));
         let vm = &self.vm;
         let interactive = vm.ready() && !vm.busy;
         let character_names: Vec<String> = vm.characters.iter()
@@ -115,14 +170,39 @@ impl Component for VoiceApp {
         // The callbacks map the index in the rendered list to its stable domain value.
         // Ignore the temporary None notification when a ComboBox list is replaced.
         let character_values = character_names.clone();
+        let voice_ids: Vec<_> = vm.project.voices.iter().map(|v| v.id).collect();
+        let voice_index = voice_ids.iter().position(|id| Some(*id) == vm.selected_voice);
+        let voice_labels: Vec<String> = vm.project.voices.iter().map(|v| format!("{} — {}", v.name, v.file_name)).collect();
         let content = Border::new()
             .padding(Thickness::uniform(16.0))
             .content(
                 StackPanel::new()
                     .spacing(8.0)
                     .children((
-                        TextBlock::new().text("VOICEVOX 音声合成").font_size(20.0),
+                        TextBlock::new().text("Voice Studio").font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                        StackPanel::new().spacing(5.0).children((
+                            TextBlock::new().text("プロジェクト"),
+                            TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
+                            TextBox::new().text(vm.project_path.clone()).placeholder_text("プロジェクトJSONのパス（保存は新規ファイル）").is_enabled(interactive).on_text_changed(context.callback(Message::ProjectPath)),
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                                Button::new().content("新規").is_enabled(interactive && !vm.dirty).on_click(context.message(Message::NewProject)),
+                                Button::new().content("開く").is_enabled(interactive && !vm.dirty).on_click(context.message(Message::OpenProject)),
+                                Button::new().content("名前を付けて保存").is_enabled(interactive).on_click(context.message(Message::SaveProject)),
+                            )),
+                            TextBlock::new().text(format!("音声一覧（{}件）{}", vm.project.voices.len(), if vm.dirty { "・未保存" } else { "" })),
+                            ComboBox::new().items_source(voice_labels).selected_index(voice_index).placeholder_text("音声を選択").horizontal_alignment(HorizontalAlignment::Stretch).is_enabled(interactive).on_selection_changed(context.callback(move |i: Option<usize>| Message::VoiceSelected(i.and_then(|i| voice_ids.get(i).copied())))),
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
+                                Button::new().content("追加用入力").is_enabled(interactive).on_click(context.message(Message::NewVoice)),
+                                Button::new().content("複製").is_enabled(interactive && vm.selected_voice.is_some()).on_click(context.message(Message::DuplicateVoice)),
+                                Button::new().content("削除").is_enabled(interactive && vm.selected_voice.is_some()).on_click(context.message(Message::DeleteVoice)),
+                                Button::new().content("↑").is_enabled(interactive).on_click(context.message(Message::MoveVoice(-1))),
+                                Button::new().content("↓").is_enabled(interactive).on_click(context.message(Message::MoveVoice(1))),
+                            )),
+                            TextBlock::new().text("表示名・WAVファイル名"),
+                            TextBox::new().text(vm.voice_name.clone()).placeholder_text("起床など").is_enabled(interactive).on_text_changed(context.callback(Message::VoiceName)),
+                            TextBox::new().text(vm.file_name.clone()).placeholder_text("wake_up.wav").is_enabled(interactive).on_text_changed(context.callback(Message::FileName)),
+                        )),
                         TextBlock::new().text("読ませたい文字"),
                         TextBox::new()
                             .text(vm.text.clone())
@@ -174,6 +254,10 @@ impl Component for VoiceApp {
                                     .on_click(context.message(Message::Save))
                                     .content("WAV保存"),
                             )),
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                            Button::new().content("音声一覧に反映").is_enabled(interactive).on_click(context.message(Message::ApplyVoice)),
+                            Button::new().content("WAV・Voice Pack 一括出力").is_enabled(interactive && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)),
+                        )),
                     )),
             );
         ScrollViewer::new()

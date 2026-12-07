@@ -1,5 +1,7 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
-use std::sync::Arc;
+use std::{sync::Arc, path::PathBuf};
+use crate::project::{Project, Voice};
+use uuid::Uuid;
 use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
 
 pub enum Effect {
@@ -11,6 +13,9 @@ pub enum Effect {
         speed: f64,
     },
     SaveWav { wav: Arc<Vec<u8>> },
+    SaveProject { project: Project, path: PathBuf },
+    OpenProject { path: PathBuf },
+    Export { engine: Arc<SynthEngine>, project: Project, directory: PathBuf },
 }
 
 pub struct ViewModel {
@@ -23,6 +28,12 @@ pub struct ViewModel {
     pub busy: bool,
     pub last_wav: Option<Arc<Vec<u8>>>,
     pub status: String,
+    pub project: Project,
+    pub selected_voice: Option<Uuid>,
+    pub voice_name: String,
+    pub file_name: String,
+    pub project_path: String,
+    pub dirty: bool,
 }
 
 impl ViewModel {
@@ -38,9 +49,108 @@ impl ViewModel {
                 busy: false,
                 last_wav: None,
                 status: "エンジンを読み込み中…".to_string(),
+                project: Project::new(),
+                selected_voice: None,
+                voice_name: String::new(),
+                file_name: format!("voice_{}.wav", Uuid::new_v4().simple()),
+                project_path: String::new(),
+                dirty: false,
             },
             Effect::LoadEngine,
         )
+    }
+
+    pub fn select_voice(&mut self, id: Uuid) {
+        if self.selected_voice == Some(id) || self.busy { return; }
+        if let Some(v) = self.project.voices.iter().find(|v| v.id == id).cloned() {
+            self.selected_voice = Some(id);
+            self.voice_name = v.name;
+            self.file_name = v.file_name;
+            self.text = v.text;
+            self.speed = v.speed;
+            if let Some(c) = self.characters.iter().find(|c| c.styles.iter().any(|s| s.id == v.style_id)) {
+                self.selected_character = c.name.clone();
+                self.selected_style = v.style_id;
+            } else {
+                self.selected_character.clear();
+                self.selected_style = v.style_id;
+                self.status = "保存されたスタイルが利用できません".into();
+            }
+            self.last_wav = None;
+        }
+    }
+    pub fn new_voice(&mut self) {
+        self.selected_voice = None;
+        self.voice_name.clear();
+        self.file_name = format!("voice_{}.wav", Uuid::new_v4().simple());
+        self.text.clear();
+        self.last_wav = None;
+    }
+    pub fn apply_voice(&mut self, duplicate: bool) {
+        if !self.current_styles().iter().any(|s| s.id == self.selected_style) {
+            self.status = "有効なスタイルを選択してください".into(); return;
+        }
+        let id = if duplicate { Uuid::new_v4() } else { self.selected_voice.unwrap_or_else(Uuid::new_v4) };
+        let v = Voice { id, name: self.voice_name.clone(), text: self.text.clone(), style_id: self.selected_style, speed: self.speed,
+            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() } };
+        let mut candidate = self.project.clone();
+        if let Some(existing) = candidate.voices.iter_mut().find(|x| x.id == id) { *existing = v.clone(); } else { candidate.voices.push(v.clone()); }
+        if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
+        self.project = candidate;
+        self.selected_voice = Some(id);
+        self.file_name = v.file_name;
+        self.dirty = true;
+        self.status = "音声一覧を更新しました。プロジェクトを保存してください".into();
+    }
+    pub fn delete_voice(&mut self) {
+        if let Some(id) = self.selected_voice {
+            self.project.voices.retain(|v| v.id != id);
+            self.dirty = true;
+            self.new_voice();
+        }
+    }
+    pub fn move_voice(&mut self, delta: isize) {
+        if let Some(i) = self.project.voices.iter().position(|v| Some(v.id) == self.selected_voice) {
+            if let Some(j) = i.checked_add_signed(delta).filter(|j| *j < self.project.voices.len()) {
+                self.project.voices.swap(i, j);
+                self.dirty = true;
+            }
+        }
+    }
+    pub fn new_project(&mut self) {
+        if self.dirty { self.status = "先にプロジェクトを保存してください".into(); return; }
+        self.project = Project::new();
+        self.project_path.clear();
+        self.new_voice();
+    }
+    pub fn save_project(&mut self) -> Option<Effect> {
+        if self.busy || self.project_path.trim().is_empty() { self.status = "新しい保存先パスを入力してください".into(); return None; }
+        self.busy = true;
+        Some(Effect::SaveProject { project: self.project.clone(), path: PathBuf::from(self.project_path.trim()) })
+    }
+    pub fn open_project(&mut self) -> Option<Effect> {
+        if self.busy || self.dirty || self.project_path.trim().is_empty() { self.status = "保存済みプロジェクトのパスを入力してください（未保存の変更は先に保存）".into(); return None; }
+        self.busy = true;
+        Some(Effect::OpenProject { path: PathBuf::from(self.project_path.trim()) })
+    }
+    pub fn project_opened(&mut self, project: Project) {
+        self.project = project;
+        self.busy = false;
+        self.dirty = false;
+        self.new_voice();
+        if let Some(id) = self.project.voices.first().map(|v| v.id) { self.select_voice(id); }
+        self.status = "プロジェクトを開きました".into();
+    }
+    pub fn export_project(&mut self) -> Option<Effect> {
+        if self.busy || self.project.voices.is_empty() { return None; }
+        let engine = self.engine.clone()?;
+        if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.style_id))) {
+            self.status = "利用できないスタイルが含まれています".into(); return None;
+        }
+        let directory = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("output"))).unwrap_or_else(|| PathBuf::from("output"));
+        self.busy = true;
+        self.status = "一括合成中…".into();
+        Some(Effect::Export { engine, project: self.project.clone(), directory })
     }
 
     pub fn ready(&self) -> bool {
@@ -107,6 +217,7 @@ impl ViewModel {
     }
 
     pub fn on_text_changed(&mut self, text: String) {
+        if self.text != text { self.last_wav = None; }
         self.text = text;
     }
 
@@ -117,18 +228,22 @@ impl ViewModel {
         if let Some(character) = self.characters.iter().find(|c| c.name == name) {
             self.selected_character = character.name.clone();
             self.selected_style = default_style_id(&character.styles);
+            self.last_wav = None;
         }
     }
 
     pub fn on_style_selected(&mut self, id: u32) {
         if self.current_styles().iter().any(|style| style.id == id) {
+            if self.selected_style != id { self.last_wav = None; }
             self.selected_style = id;
         }
     }
 
     pub fn on_speed_changed(&mut self, value: Option<f64>) {
         if let Some(v) = value.filter(|v| v.is_finite()) {
-            self.speed = v.clamp(0.5, 2.0);
+            let speed = v.clamp(0.5, 2.0);
+            if self.speed != speed { self.last_wav = None; }
+            self.speed = speed;
         }
     }
 
