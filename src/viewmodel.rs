@@ -1,6 +1,6 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
 use std::{sync::Arc, path::PathBuf};
-use crate::project::{Alarm, DayChoice, Project, Voice};
+use crate::project::{Alarm, DayChoice, Project, Voice, SynthesisSettings};
 use uuid::Uuid;
 use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
 
@@ -9,8 +9,7 @@ pub enum Effect {
     SynthesizePlay {
         engine: Arc<SynthEngine>,
         text: String,
-        style_id: u32,
-        speed: f64,
+        settings: SynthesisSettings,
     },
     SaveWav { wav: Arc<Vec<u8>> },
     SaveProject { project: Project, path: PathBuf },
@@ -104,7 +103,7 @@ impl ViewModel {
         let engine = self.engine.clone()?;
         self.busy = true;
         self.status = "曜日別音声を試聴中…".into();
-        Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), style_id: voice.style_id, speed: voice.speed })
+        Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), settings: voice.settings(self.project.synthesis_defaults) })
     }
     pub fn select_voice(&mut self, id: Uuid) {
         if self.selected_voice == Some(id) || self.busy { return; }
@@ -196,7 +195,7 @@ impl ViewModel {
         if self.busy || self.project.voices.is_empty() { return None; }
         if self.alarm_pending() { self.status = "先にアラーム編集を反映してください".into(); return None; }
         let engine = self.engine.clone()?;
-        if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.style_id))) {
+        if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.settings(self.project.synthesis_defaults).style_id))) {
             self.status = "利用できないスタイルが含まれています".into(); return None;
         }
         let directory = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("output"))).unwrap_or_else(|| PathBuf::from("output"));
@@ -309,8 +308,7 @@ impl ViewModel {
         Some(Effect::SynthesizePlay {
             engine,
             text: self.text.clone(),
-            style_id: self.selected_style,
-            speed: self.speed,
+            settings: SynthesisSettings { style_id: self.selected_style, speed: self.speed, ..self.project.synthesis_defaults },
         })
     }
 

@@ -72,9 +72,9 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
                 Err(err) => Message::EngineFailed(format!("{err:#}")),
             });
         }
-        Effect::SynthesizePlay { engine, text, style_id, speed } => {
+        Effect::SynthesizePlay { engine, text, settings } => {
             _ = context.spawn_background(move |_| {
-                match engine.synthesize(&text, style_id, speed) {
+                match engine.synthesize_settings(&text, settings) {
                     Ok(wav) => {
                         if let Err(err) = playback::play_wav(wav.clone()) {
                             return Message::PlaybackFailed(wav, format!("{err:#}"));
@@ -99,8 +99,8 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
         }
         Effect::Export { engine, project, directory } => {
             _ = context.spawn_background(move |_| {
-                let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
-                match project::export(&project, &directory, |v| engine.synthesize(&v.text, v.style_id, v.speed), &credits) {
+                let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.settings(project.synthesis_defaults).style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
+                match project::export(&project, &directory, |v| engine.synthesize_settings(&v.text, v.settings(project.synthesis_defaults)), &credits) {
                     Ok(path) => Message::Saved(path.display().to_string()),
                     Err(e) => Message::SaveFailed(format!("{e:#}")),
                 }
@@ -182,8 +182,8 @@ impl Component for VoiceApp {
             Message::AlarmVolume(v) => { if let (Some(a), Some(v)) = (&mut self.vm.alarm_draft, v.filter(|v| v.is_finite())) { a.volume = v.clamp(0.0, 100.0).round() as u8; } },
             Message::AlarmDay(day, choice) => self.vm.change_day(day, choice),
             Message::PreviewDay(day) => {
-                if let Some(Effect::SynthesizePlay { engine, text, style_id, speed }) = self.vm.preview_alarm(day) {
-                    _ = context.spawn_background(move |_| match engine.synthesize(&text, style_id, speed).and_then(playback::play_wav) {
+                if let Some(Effect::SynthesizePlay { engine, text, settings }) = self.vm.preview_alarm(day) {
+                    _ = context.spawn_background(move |_| match engine.synthesize_settings(&text, settings).and_then(playback::play_wav) {
                         Ok(()) => Message::PreviewDone,
                         Err(e) => Message::PreviewFailed(format!("{e:#}")),
                     });

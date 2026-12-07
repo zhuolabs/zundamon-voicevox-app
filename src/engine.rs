@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use anyhow::{Context as _, anyhow};
-use typed_floats::tf32::PositiveFinite;
+use typed_floats::tf32::{PositiveFinite, NonNaNFinite};
+use crate::project::SynthesisSettings;
 use voicevox_core::blocking::{Onnxruntime, OpenJtalk, Synthesizer, VoiceModelFile};
 use voicevox_core::{AccelerationMode, StyleId, StyleType};
 
@@ -116,18 +117,33 @@ impl SynthEngine {
         Ok(Self { synth: Mutex::new(synth), characters })
     }
 
+    #[cfg(test)]
     pub fn synthesize(&self, text: &str, style_id: u32, speed_scale: f64) -> anyhow::Result<Vec<u8>> {
+        self.synthesize_settings(text, SynthesisSettings { style_id, speed: speed_scale, ..Default::default() })
+    }
+    pub fn synthesize_settings(&self, text: &str, settings: SynthesisSettings) -> anyhow::Result<Vec<u8>> {
+        settings.validate()?;
         let synth = self.synth.lock().map_err(|_| anyhow!("Synthesizer のロックが壊れています"))?;
-        let style = StyleId::new(style_id);
+        let style = StyleId::new(settings.style_id);
         let mut query = synth.create_audio_query(text, style)
             .context("AudioQuery の生成に失敗")?;
-        query.speed_scale = PositiveFinite::new(speed_scale as f32)
-            .map_err(|_| anyhow!("速度が不正です: {speed_scale}"))?;
+        apply_settings(&mut query, settings)?;
         let wav = synth.synthesis(&query, style)
             .perform()
             .context("音声合成に失敗")?;
         Ok(wav)
     }
+}
+
+fn apply_settings(query: &mut voicevox_core::AudioQuery, settings: SynthesisSettings) -> anyhow::Result<()> {
+    settings.validate()?;
+    query.speed_scale = PositiveFinite::new(settings.speed as f32).map_err(|_| anyhow!("Invalid speed"))?;
+    query.pitch_scale = NonNaNFinite::new(settings.pitch as f32).map_err(|_| anyhow!("Invalid pitch"))?;
+    query.intonation_scale = NonNaNFinite::new(settings.intonation as f32).map_err(|_| anyhow!("Invalid intonation"))?;
+    query.volume_scale = PositiveFinite::new(settings.volume as f32).map_err(|_| anyhow!("Invalid volume"))?;
+    query.pre_phoneme_length = PositiveFinite::new(settings.pre_silence as f32).map_err(|_| anyhow!("Invalid pre silence"))?;
+    query.post_phoneme_length = PositiveFinite::new(settings.post_silence as f32).map_err(|_| anyhow!("Invalid post silence"))?;
+    Ok(())
 }
 
 fn is_talk_style(style: StyleType) -> bool {
@@ -184,6 +200,23 @@ fn save_wav_in(dir: &Path, wav: &[u8]) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_query_settings_mapping() -> anyhow::Result<()> {
+        let mut query: voicevox_core::AudioQuery = serde_json::from_value(serde_json::json!({
+            "accent_phrases": [], "speedScale": 1.0, "pitchScale": 0.0,
+            "intonationScale": 1.0, "volumeScale": 1.0,
+            "prePhonemeLength": 0.1, "postPhonemeLength": 0.1,
+            "outputSamplingRate": 24000, "outputStereo": false
+        }))?;
+        let settings = SynthesisSettings { style_id: 3, speed: 1.5, pitch: -0.125, intonation: 0.0, volume: 0.0, pre_silence: 0.0, post_silence: 0.5 };
+        apply_settings(&mut query, settings)?;
+        let json = serde_json::to_value(query)?;
+        for (key, expected) in [("speedScale",1.5),("pitchScale",-0.125),("intonationScale",0.0),("volumeScale",0.0),("prePhonemeLength",0.0),("postPhonemeLength",0.5)] {
+            assert_eq!(json[key].as_f64(), Some(expected));
+        }
+        Ok(())
+    }
 
     #[test]
     fn official_and_legacy_model_paths() -> anyhow::Result<()> {
