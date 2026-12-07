@@ -1,12 +1,15 @@
-# Roadmap
+# Voice Clock Studio v1.0 roadmap
+正式な範囲・受入条件: [requirements-v1.0.md](requirements-v1.0.md)。
 
-- [x] Record revised architecture and v2 complete-schedule interchange contract.
-- [x] Initial voice model, persistence, editing UI and batch export code (unverified).
-- [ ] Implement alarm model, validation, v1 project migration and complete pack export.
-- [ ] Integrate schedule editor, weekday-specific voice overrides, voice reference protection and Voice Clock Studio branding.
-- [ ] Test weekday fallback, inactive days, invalid override references and next-occurrence voice resolution.
-- [ ] Improve unsaved-edit protection, normal save and synthesis settings.
-- [ ] Verify Windows CI, unit tests, actual GPU synthesis and manual UI.
-- [ ] Develop read-only Android Voice Clock separately.
+- [x] ユーザー承認による仕様固定。
+- [x] 音声・アラーム・曜日別上書きの基本実装、v2 ZIP出力。
+- [x] 初期実装 Windows CI成功 (6e8ebfa、run 47806037906、12 passed/1 ignored)。
+- [ ] V2: 合成設定拡充・共通設定・個別上書き・全合成経路統一。
+- [ ] P1: 上書き保存・ダイアログ・未保存保護・前回プロジェクト復元。
+- [ ] V1/U1: 即時編集・一覧/タブUI。
+- [ ] S1: アラーム複製、一覧・時分専用入力。
+- [ ] E1: 出力先・進捗・取消、失敗時の保護。
+- [ ] Q1: 追加単体/結合テスト、最終Windows CI、実機、README/ガイド、Release ZIP。
+- [ ] Android Voice Clock は別プロジェクト、今回対象外。
 
-Completion requires creation of voices and schedules, persistence/reopen, individual preview and export of a complete validated pack. CI alone cannot establish manual audio/UI behavior. Previous voice-only implementation is superseded by the v2 design.
+チェックは検証証拠に基づき更新する。初期CI成功は最新変更の成功を意味しない。
