@@ -4,6 +4,7 @@ mod engine;
 mod playback;
 mod project;
 mod preferences;
+mod close_guard;
 mod viewmodel;
 
 use std::{sync::Arc, path::PathBuf};
@@ -14,6 +15,7 @@ use viewmodel::{Effect, ViewModel, Parameter};
 
 #[derive(Clone)]
 enum Message {
+    CloseGuardInstalled(bool),
     EngineReady(Arc<SynthEngine>),
     EngineFailed(String),
     TextChanged(String),
@@ -75,6 +77,7 @@ enum ProjectAction { New, Open(PathBuf) }
 struct VoiceApp {
     vm: ViewModel,
     after_save: Option<ProjectAction>,
+    close_state: Arc<close_guard::CloseState>,
 }
 
 impl VoiceApp {
@@ -183,11 +186,17 @@ impl Component for VoiceApp {
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
         let (vm, effect) = ViewModel::new();
         run_effect(context, effect);
-        Self { vm, after_save: None }
+        let close_state = Arc::new(close_guard::CloseState::default());
+        let state = close_state.clone();
+        context.run_window(move |window| Message::CloseGuardInstalled(close_guard::install(window.as_raw(), state)));
+        Self { vm, after_save: None, close_state }
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
+            Message::CloseGuardInstalled(ok) => {
+                if !ok { self.vm.status = "終了時保護を初期化できません。閉じる前に保存してください".into(); }
+            },
             Message::EngineReady(engine) => {
                 self.vm.on_engine_ready(engine);
                 self.vm.busy = true;
@@ -311,6 +320,7 @@ impl Component for VoiceApp {
             Message::PreviewDone => { self.vm.busy = false; self.vm.status = "試聴完了".into(); },
             Message::PreviewFailed(e) => self.vm.on_speak_failed(e),
         }
+        self.close_state.update(self.vm.has_unsaved_changes(), self.vm.busy);
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
