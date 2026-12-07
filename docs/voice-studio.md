@@ -1,3 +1,7 @@
 # Voice Clock Studio requirements
 
 One project contains a stable UUID, name, ordered voices and alarm schedules. Voice editor supports name, text, style ID, speed, WAV filename, preview, add/edit/delete/duplicate/reorder. Pitch, intonation, volume and shared synthesis defaults are planned. Schedule editor supports stable alarm UUID, name, local time HH:mm, weekdays, voice selection, enabled flag, playback mode and volume. Default to every day, once, volume 100%. Allow reuse of a voice by multiple alarms. Reject deletion of a referenced voice until its alarms are removed or reassigned. Show schedule ordered by time; validate all references before saving/export. Save/reopen full project JSON. Export named WAVs and a single ZIP containing all schedules and audio. Do not publish partial packs; never silently discard edits or overwrite user outputs. Preserve single voice preview/save and credits. Design two editor views (voices and schedule). Provide actionable error messages.
+
+## Weekday-specific audio
+
+Each alarm has a default voice and an optional override for each active weekday. The editor displays all seven weekdays, each selectable as disabled, default voice, or a specific voice. Disabled removes the weekday from the active weekdays array; default removes the override. Keep alarm time and ID shared across weekdays. Protect voices referenced by defaults or overrides from deletion. Show effective voice per weekday and allow individual preview. Different times use separate alarms. No random selection in this version.
