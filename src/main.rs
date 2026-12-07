@@ -180,13 +180,15 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Ar
             });
         }
         Effect::SaveProject { project, path, expected } => {
-            _ = context.spawn_background(move |_| match (|| -> anyhow::Result<Vec<u8>> {
-                match expected { Some(bytes) => project.save_existing(&path, &bytes)?, None => project.save(&path)? }
-                let bytes = std::fs::read(&path)?;
-                Ok(bytes)
-            })() {
-                Ok(bytes) => Message::ProjectSaved(path, bytes),
-                Err(e) => Message::SaveFailed(format!("{e:#}")),
+            _ = context.spawn_background(move |_| {
+                let result = match expected {
+                    Some(bytes) => project.save_existing(&path, &bytes),
+                    None => project.save(&path),
+                };
+                match result {
+                    Ok(bytes) => Message::ProjectSaved(path, bytes),
+                    Err(e) => Message::SaveFailed(format!("{e:#}")),
+                }
             });
         }
         Effect::OpenProject { path } => {

@@ -5,3 +5,9 @@ UTF-8 JSON and ZIP. Editing file suffix .voiceproject.json: {version:2,id:UUID,n
 ## Weekday overrides (v2 additive field)
 
 Optional `weekday_voice_ids` maps canonical string ISO weekday keys `"1"` through `"7"` to voice UUIDs. Missing field or empty object means no overrides. Every key must belong to the active `weekdays` array; every value must reference a voice in the same project. Reject invalid keys, duplicate keys and dangling references. For an enabled alarm on an active weekday, the override takes precedence over `voice_id`; otherwise `voice_id` is used. Inactive days do not play. All default and override voices must exist. Example: `"weekdays":[1,2,3,4,5], "voice_id":"<default UUID>", "weekday_voice_ids":{"1":"<Monday UUID>","5":"<Friday UUID>"}`. Both editor JSON and pack manifest use the same Alarm schema. v2 is still a draft; no released Android importer exists.
+
+## Synthesis settings
+
+Editing files may include a project-level `synthesis_defaults` object and a voice-level `overrides` object. Both use the keys `style_id`, `speed`, `pitch`, `intonation`, `volume`, `pre_silence`, and `post_silence`. Silence is measured in seconds. Missing or null keys inside `overrides` inherit the corresponding project defaults. If the entire `overrides` object is absent or null, the voice's legacy `style_id` and `speed` are retained as overrides.
+
+The exported manifest includes a `synthesis` object on each voice with all seven resolved settings. The top-level `style_id` and `speed` on each manifest voice match the values in that object. Playback uses the generated WAV and the alarm's separate playback volume.

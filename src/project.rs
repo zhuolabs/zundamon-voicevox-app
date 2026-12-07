@@ -180,16 +180,17 @@ impl Project {
         project.validate()?;
         Ok(project)
     }
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: &Path) -> Result<Vec<u8>> {
         self.save_impl(path, None)
     }
-    pub fn save_existing(&self, path: &Path, expected: &[u8]) -> Result<()> {
+    pub fn save_existing(&self, path: &Path, expected: &[u8]) -> Result<Vec<u8>> {
         self.save_impl(path, Some(expected))
     }
-    fn save_impl(&self, path: &Path, expected: Option<&[u8]>) -> Result<()> {
+    fn save_impl(&self, path: &Path, expected: Option<&[u8]>) -> Result<Vec<u8>> {
         self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-        serde_json::to_writer_pretty(&mut temp, self)?;
+        temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
         if let Some(expected) = expected {
             ensure!(fs::read(path)? == expected, "ファイルが外部で変更されました。別名で保存してください");
@@ -197,7 +198,7 @@ impl Project {
         } else {
             temp.persist_noclobber(path).map_err(|e| e.error)?;
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 fn parent(path: &Path) -> &Path {
@@ -328,7 +329,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.voiceproject.json");
         let p = sample();
-        p.save(&path)?;
+        let written = p.save(&path)?;
+        assert_eq!(written, fs::read(&path)?);
         let loaded = Project::load(&path)?;
         assert_eq!(loaded.id, p.id);
         assert_eq!(loaded.voices[0].id, p.voices[0].id);
@@ -343,11 +345,12 @@ mod tests {
         p.save(&path)?;
         let original = fs::read(&path)?;
         p.name = "updated".into();
-        p.save_existing(&path, &original)?;
+        let updated = p.save_existing(&path, &original)?;
+        assert_eq!(updated, fs::read(&path)?);
         assert_eq!(Project::load(&path)?.name, "updated");
         assert!(p.save_existing(&path, &original).is_err());
         fs::write(&path, b"external")?;
-        assert!(p.save_existing(&path, &original).is_err());
+        assert!(p.save_existing(&path, &updated).is_err());
         assert_eq!(fs::read(&path)?, b"external");
         Ok(())
     }
