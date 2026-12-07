@@ -379,6 +379,66 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("previous"))?, b"keep");
         Ok(())
     }
+    // Valid mono 16-bit PCM fixture; no engine assets needed in CI.
+    fn pcm_fixture(sample: i16) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(b"RIFF"); b.extend(38u32.to_le_bytes()); b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes()); b.extend(1u16.to_le_bytes()); b.extend(1u16.to_le_bytes());
+        b.extend(24000u32.to_le_bytes()); b.extend(48000u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes()); b.extend(16u16.to_le_bytes()); b.extend(b"data");
+        b.extend(2u32.to_le_bytes()); b.extend(sample.to_le_bytes()); b
+    }
+    #[test]
+    fn project_to_pack_round_trip() -> Result<()> {
+        use std::io::Read;
+        let temp = tempfile::tempdir()?;
+        let mut p = sample();
+        p.synthesis_defaults.speed = 1.4;
+        let base = p.voices[0].id;
+        let mut monday = p.voices[0].clone();
+        monday.id = Uuid::new_v4();
+        monday.file_name = "monday.wav".into();
+        monday.overrides = Some(SynthesisOverrides { pitch: Some(-0.1), ..Default::default() });
+        let monday_id = monday.id;
+        p.voices.push(monday);
+        let mut alarm = Alarm::new(base);
+        alarm.name = "起床".into();
+        alarm.set_day(1, DayChoice::Voice(monday_id));
+        alarm.set_day(7, DayChoice::Off);
+        p.alarms.push(alarm);
+        let file = temp.path().join("project.voiceproject.json");
+        p.save(&file)?;
+        let loaded = Project::load(&file)?;
+        let control = ExportControl::default();
+        let out = export_controlled(&loaded, &temp.path().join("packs"), |v| {
+            Ok(pcm_fixture(if v.id == base { 100 } else { 200 }))
+        }, &["VOICEVOX:ずんだもん".into()], &control)?;
+        assert_eq!(control.completed(), 2);
+        let mut zip = zip::ZipArchive::new(fs::File::open(out.join("schedule.voiceclock.zip"))?)?;
+        assert_eq!(zip.len(), 3);
+        let mut manifest = Vec::new();
+        zip.by_name("manifest.json")?.read_to_end(&mut manifest)?;
+        assert_eq!(manifest, fs::read(out.join("manifest.json"))?);
+        let json: serde_json::Value = serde_json::from_slice(&manifest)?;
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["project_id"], p.id.to_string());
+        assert_eq!(json["voices"][1]["synthesis"]["speed"], 1.4);
+        assert_eq!(json["voices"][1]["synthesis"]["pitch"], -0.1);
+        assert_eq!(json["alarms"][0]["weekday_voice_ids"]["1"], monday_id.to_string());
+        assert_eq!(json["credits"][0], "VOICEVOX:ずんだもん");
+        let alarm: Alarm = serde_json::from_value(json["alarms"][0].clone())?;
+        assert_eq!(alarm.effective_voice(1), Some(monday_id));
+        assert_eq!(alarm.effective_voice(2), Some(base));
+        assert_eq!(alarm.effective_voice(7), None);
+        for (name, sample) in [("wake.wav", 100), ("monday.wav", 200)] {
+            let path = format!("voices/{name}");
+            let mut bytes = Vec::new();
+            zip.by_name(&path)?.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, pcm_fixture(sample));
+            assert_eq!(bytes, fs::read(out.join(path))?);
+        }
+        Ok(())
+    }
     #[test]
     fn zip_and_wav_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;

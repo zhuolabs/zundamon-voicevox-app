@@ -1,8 +1,8 @@
-# VOICEVOX 音声合成アプリ（Rust × Windows Reactor）
+# Voice Clock Studio — Windows x64
 
-Windows Reactor 0.100.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。元の ViewModel / Effect 構成を維持しています。テキスト入力、キャラクター・読み上げスタイル選択、速度変更、音声再生、WAV 保存に対応する設計です。
+Windows Reactor 0.100.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。複数の音声素材と曜日別アラームを編集し、WAV と Voice Clock Pack v2 を一括出力する Windows アプリです。Android 側の再生アプリは別プロジェクトです。
 
-従来の self-contained 版は CI #8 でデバッグ・リリースビルド、単体テスト6件、配布アーティファクト生成に成功しました。GUI の実機動作は未確認です。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認してください。
+v1.0 開発中。実機確認・正式リリース前です。承認済みの [仕様](docs/requirements-v1.0.md)、[進捗](docs/roadmap.md)、[使用説明書](USER_GUIDE.md) を参照してください。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認できます。
 
 ## 初回セットアップ（DirectML版）
 
