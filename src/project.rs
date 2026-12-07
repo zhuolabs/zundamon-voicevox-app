@@ -4,6 +4,48 @@ use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashSet}, fs, io::Write, path::{Path, PathBuf}};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SynthesisSettings {
+    pub style_id: u32,
+    pub speed: f64,
+    pub pitch: f64,
+    pub intonation: f64,
+    pub volume: f64,
+    pub pre_silence: f64,
+    pub post_silence: f64,
+}
+impl Default for SynthesisSettings {
+    fn default() -> Self { Self { style_id: 3, speed: 1.0, pitch: 0.0, intonation: 1.0, volume: 1.0, pre_silence: 0.1, post_silence: 0.1 } }
+}
+impl SynthesisSettings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!((0.5..=2.0).contains(&self.speed), "Invalid speed");
+        ensure!((-0.15..=0.15).contains(&self.pitch), "Invalid pitch");
+        ensure!((0.0..=2.0).contains(&self.intonation), "Invalid intonation");
+        ensure!((0.0..=2.0).contains(&self.volume), "Invalid volume");
+        ensure!((0.0..=5.0).contains(&self.pre_silence), "Invalid pre_silence");
+        ensure!((0.0..=5.0).contains(&self.post_silence), "Invalid post_silence");
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SynthesisOverrides {
+    pub style_id: Option<u32>,
+    pub speed: Option<f64>,
+    pub pitch: Option<f64>,
+    pub intonation: Option<f64>,
+    pub volume: Option<f64>,
+    pub pre_silence: Option<f64>,
+    pub post_silence: Option<f64>,
+}
+impl SynthesisOverrides {
+    pub fn resolve(&self, defaults: SynthesisSettings) -> SynthesisSettings {
+        SynthesisSettings { style_id: self.style_id.unwrap_or(defaults.style_id), speed: self.speed.unwrap_or(defaults.speed), pitch: self.pitch.unwrap_or(defaults.pitch), intonation: self.intonation.unwrap_or(defaults.intonation), volume: self.volume.unwrap_or(defaults.volume), pre_silence: self.pre_silence.unwrap_or(defaults.pre_silence), post_silence: self.post_silence.unwrap_or(defaults.post_silence) }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Voice {
     pub id: Uuid,
@@ -12,6 +54,13 @@ pub struct Voice {
     pub style_id: u32,
     pub speed: f64,
     pub file_name: String,
+    #[serde(default)]
+    pub overrides: Option<SynthesisOverrides>,
+}
+impl Voice {
+    pub fn settings(&self, defaults: SynthesisSettings) -> SynthesisSettings {
+        self.overrides.unwrap_or(SynthesisOverrides { style_id: Some(self.style_id), speed: Some(self.speed), ..Default::default() }).resolve(defaults)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,19 +135,22 @@ pub struct Project {
     pub voices: Vec<Voice>,
     #[serde(default)]
     pub alarms: Vec<Alarm>,
+    #[serde(default)]
+    pub synthesis_defaults: SynthesisSettings,
 }
 impl Project {
     pub fn new() -> Self {
-        Self { version: 2, id: Uuid::new_v4(), name: "新規プロジェクト".into(), voices: vec![], alarms: vec![] }
+        Self { version: 2, id: Uuid::new_v4(), name: "新規プロジェクト".into(), voices: vec![], alarms: vec![], synthesis_defaults: SynthesisSettings::default() }
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 2, "未対応のプロジェクト形式");
         ensure!(!self.id.is_nil() && !self.name.trim().is_empty(), "プロジェクト名またはIDが不正です");
+        self.synthesis_defaults.validate()?;
         let (mut ids, mut names) = (HashSet::new(), HashSet::new());
         for v in &self.voices {
             ensure!(!v.id.is_nil() && ids.insert(v.id), "音声IDが重複または不正です");
             ensure!(!v.name.trim().is_empty() && !v.text.trim().is_empty(), "表示名と文言を入力してください");
-            ensure!((0.5..=2.0).contains(&v.speed), "速度が範囲外です");
+            v.settings(self.synthesis_defaults).validate()?;
             ensure!(safe_name(&v.file_name), "不正なWAVファイル名: {}", v.file_name);
             ensure!(names.insert(v.file_name.to_ascii_lowercase()), "ファイル名が重複しています: {}", v.file_name);
         }
@@ -154,7 +206,7 @@ pub fn export(project: &Project, directory: &Path, mut synthesize: impl FnMut(&V
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let entries: Vec<_> = project.voices.iter().map(|v| serde_json::json!({
         "id": v.id, "name": v.name, "text": v.text, "file": format!("voices/{}", v.file_name),
-        "style_id": v.style_id, "speed": v.speed
+        "style_id": v.settings(project.synthesis_defaults).style_id, "speed": v.settings(project.synthesis_defaults).speed, "synthesis": v.settings(project.synthesis_defaults)
     })).collect();
     let manifest = serde_json::json!({"version":2,"project_id":project.id,"name":project.name,"voices":entries,"alarms":project.alarms,"credits":credits});
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -182,8 +234,23 @@ mod tests {
     use super::*;
     fn sample() -> Project {
         let mut p = Project::new();
-        p.voices.push(Voice { id: Uuid::new_v4(), name: "起床".into(), text: "起きるのだ".into(), style_id: 3, speed: 1.0, file_name: "wake.wav".into() });
+        p.voices.push(Voice { id: Uuid::new_v4(), name: "起床".into(), text: "起きるのだ".into(), style_id: 3, speed: 1.0, file_name: "wake.wav".into(), overrides: None });
         p
+    }
+    #[test]
+    fn synthesis_inheritance_and_legacy() -> Result<()> {
+        let mut p = sample();
+        p.synthesis_defaults.pitch = 0.1;
+        p.synthesis_defaults.speed = 1.5;
+        assert_eq!(p.voices[0].settings(p.synthesis_defaults).speed, 1.0);
+        p.voices[0].overrides = Some(SynthesisOverrides { pitch: Some(-0.1), ..Default::default() });
+        let s = p.voices[0].settings(p.synthesis_defaults);
+        assert_eq!(s.speed, 1.5);
+        assert_eq!(s.pitch, -0.1);
+        p.validate()?;
+        p.voices[0].overrides.as_mut().unwrap().volume = Some(9.0);
+        assert!(p.validate().is_err());
+        Ok(())
     }
     #[test]
     fn weekday_resolution_and_validation() -> Result<()> {

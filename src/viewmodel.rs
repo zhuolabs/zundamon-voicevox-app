@@ -138,7 +138,7 @@ impl ViewModel {
         }
         let id = if duplicate { Uuid::new_v4() } else { self.selected_voice.unwrap_or_else(Uuid::new_v4) };
         let v = Voice { id, name: self.voice_name.clone(), text: self.text.clone(), style_id: self.selected_style, speed: self.speed,
-            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() } };
+            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: self.project.voices.iter().find(|v| Some(v.id) == self.selected_voice).and_then(|v| v.overrides) };
         let mut candidate = self.project.clone();
         if let Some(existing) = candidate.voices.iter_mut().find(|x| x.id == id) { *existing = v.clone(); } else { candidate.voices.push(v.clone()); }
         if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
