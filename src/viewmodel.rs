@@ -330,6 +330,7 @@ impl ViewModel {
         Some(Effect::Export { engine, project: self.project.clone(), directory, control })
     }
 
+    pub fn engine(&self) -> Option<Arc<SynthEngine>> { self.engine.clone() }
     pub fn ready(&self) -> bool {
         self.engine.is_some()
     }
@@ -354,13 +355,13 @@ impl ViewModel {
         let initial = self.characters.iter()
             .find(|c| c.name == "ずんだもん")
             .or_else(|| self.characters.first());
-        if self.saved_path.is_none() { if let Some(character) = initial {
+        if self.saved_path.is_none() && !self.dirty && self.project.voices.is_empty() { if let Some(character) = initial {
             self.selected_character = character.name.clone();
             self.project.synthesis_defaults.style_id = default_style_id(&character.styles);
         } }
         self.sync_style();
         self.engine = Some(engine);
-        self.status = "準備完了".to_string();
+        // Preserve project restore/edit status; engine progress is displayed separately.
     }
 
     pub fn on_engine_failed(&mut self, err: String) {

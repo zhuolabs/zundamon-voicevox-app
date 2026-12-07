@@ -18,6 +18,9 @@ enum Message {
     CloseGuardInstalled(bool),
     Noop,
     EngineReady(Arc<SynthEngine>),
+    StartupRestored(Result<Option<(project::Project, PathBuf, Vec<u8>)>, String>),
+    EngineTick,
+    PrewarmDone(Result<(), String>),
     EngineFailed(String),
     TextChanged(String),
     CharacterSelected(Option<String>),
@@ -83,14 +86,27 @@ struct VoiceApp {
     vm: ViewModel,
     after_save: Option<ProjectAction>,
     close_state: Arc<close_guard::CloseState>,
+    engine_progress: Arc<std::sync::Mutex<String>>,
+    engine_preparing: bool,
+    restore_pending: bool,
+    prewarm_started: bool,
 }
 
 impl VoiceApp {
+    fn try_prewarm(&mut self, context: &ComponentContext<Self>) {
+        if self.restore_pending || self.prewarm_started { return; }
+        let Some(engine) = self.vm.engine() else { return; };
+        self.prewarm_started = true;
+        let mut styles: Vec<_> = self.vm.project.voices.iter().map(|v| v.settings(self.vm.project.synthesis_defaults).style_id).collect();
+        if styles.is_empty() { styles.push(self.vm.project.synthesis_defaults.style_id); }
+        let progress = self.engine_progress.clone();
+        _ = context.spawn_background(move |_| Message::PrewarmDone(engine.prewarm(&styles, |s| set_progress(&progress, s)).map_err(|e| format!("{e:#}"))));
+    }
     fn perform_action(&mut self, action: ProjectAction, context: &ComponentContext<Self>) {
         match action {
             ProjectAction::New => self.vm.new_project(),
             ProjectAction::Open(path) => {
-                if let Some(e) = self.vm.open_project(path) { run_effect(context, e); }
+                if let Some(e) = self.vm.open_project(path) { run_effect(context, e, self.engine_progress.clone()); }
             }
         }
     }
@@ -122,24 +138,24 @@ impl VoiceApp {
     fn begin_save(&mut self, path: PathBuf, save_as: bool, next: Option<ProjectAction>, context: &ComponentContext<Self>) {
         if let Some(e) = self.vm.save_project(path, save_as) {
             self.after_save = next;
-            run_effect(context, e);
+            run_effect(context, e, self.engine_progress.clone());
         }
     }
 
 }
 
 /// ViewModel の Effect を背景スレッドで実行し、結果を Message で戻す。
-fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
+fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Arc<std::sync::Mutex<String>>) {
     match effect {
         Effect::LoadEngine => {
-            _ = context.spawn_background(|_| match SynthEngine::load() {
+            _ = context.spawn_background(|_| match SynthEngine::scan(|s| set_progress(&progress, s)) {
                 Ok(engine) => Message::EngineReady(Arc::new(engine)),
                 Err(err) => Message::EngineFailed(format!("{err:#}")),
             });
         }
         Effect::SynthesizePlay { engine, text, settings } => {
             _ = context.spawn_background(move |_| {
-                match engine.synthesize_settings(&text, settings) {
+                match engine.synthesize_with_progress(&text, settings, |s| set_progress(&progress, s)) {
                     Ok(wav) => {
                         if let Err(err) = playback::play_wav(wav.clone()) {
                             return Message::PlaybackFailed(wav, format!("{err:#}"));
@@ -169,7 +185,7 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
         Effect::Export { engine, project, directory, control } => {
             _ = context.spawn_background(move |_| {
                 let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.settings(project.synthesis_defaults).style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
-                Message::ExportFinished(project::export_controlled(&project, &directory, |v| engine.synthesize_settings(&v.text, v.settings(project.synthesis_defaults)), &credits, &control).map_err(|e| format!("{e:#}")) )
+                Message::ExportFinished(project::export_controlled(&project, &directory, |v| engine.synthesize_with_progress(&v.text, v.settings(project.synthesis_defaults), |s| set_progress(&progress, s)), &credits, &control).map_err(|e| format!("{e:#}")) )
             });
         }
         Effect::SaveWav { wav } => {
@@ -181,6 +197,12 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
     }
 }
 
+fn set_progress(progress: &std::sync::Mutex<String>, value: String) {
+    if let Ok(mut p) = progress.lock() { *p = value; }
+}
+fn engine_tick(context: &ComponentContext<VoiceApp>) {
+    _ = context.spawn_background(|_| { std::thread::sleep(std::time::Duration::from_millis(200)); Message::EngineTick });
+}
 fn export_tick(context: &ComponentContext<VoiceApp>, control: Arc<project::ExportControl>) {
     _ = context.spawn_background(move |_| {
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -202,12 +224,16 @@ impl Component for VoiceApp {
     type Message = Message;
 
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
-        let (vm, effect) = ViewModel::new();
-        run_effect(context, effect);
+        let (mut vm, effect) = ViewModel::new();
+        vm.busy = true;
+        let engine_progress = Arc::new(std::sync::Mutex::new("モデル情報を取得中…".into()));
+        run_effect(context, effect, engine_progress.clone());
+        _ = context.spawn_background(|_| Message::StartupRestored(preferences::restore().map_err(|e| format!("{e:#}"))));
+        engine_tick(context);
         let close_state = Arc::new(close_guard::CloseState::default());
         let state = close_state.clone();
         context.run_window(move |window| Message::CloseGuardInstalled(close_guard::install(window.as_raw(), state)));
-        Self { vm, after_save: None, close_state }
+        Self { vm, after_save: None, close_state, engine_progress, engine_preparing: true, restore_pending: true, prewarm_started: false }
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
@@ -218,14 +244,33 @@ impl Component for VoiceApp {
             },
             Message::EngineReady(engine) => {
                 self.vm.on_engine_ready(engine);
-                self.vm.busy = true;
-                _ = context.spawn_background(|_| match preferences::restore() {
-                    Ok(Some((p, path, bytes))) => Message::ProjectOpened(p, path, bytes),
-                    Ok(None) => Message::RestoreFailed(String::new()),
-                    Err(e) => Message::RestoreFailed(format!("{e:#}")),
+                self.try_prewarm(context);
+            },
+            Message::EngineFailed(err) => {
+                self.engine_preparing = false;
+                set_progress(&self.engine_progress, format!("モデル情報取得失敗: {err}"));
+                self.vm.on_engine_failed(err);
+            },
+            Message::StartupRestored(result) => {
+                self.restore_pending = false;
+                self.vm.busy = false;
+                match result {
+                    Ok(Some((p,path,bytes))) => self.vm.project_opened(p,path,bytes),
+                    Ok(None) => self.vm.status = "プロジェクト編集可能".into(),
+                    Err(e) => self.vm.status = format!("前回のプロジェクトを復元できません: {e}"),
+                }
+                self.try_prewarm(context);
+            },
+            Message::EngineTick => {
+                engine_tick(context);
+            },
+            Message::PrewarmDone(result) => {
+                self.engine_preparing = false;
+                set_progress(&self.engine_progress, match result {
+                    Ok(()) => "音声エンジン準備完了".into(),
+                    Err(e) => format!("先行ロード失敗（試聴時に再試行）: {e}"),
                 });
             },
-            Message::EngineFailed(err) => self.vm.on_engine_failed(err),
             Message::TextChanged(text) => self.vm.on_text_changed(text),
             Message::CharacterSelected(Some(name)) => self.vm.on_character_selected(&name),
             Message::StyleSelected(Some(id)) => self.vm.on_style_selected(id),
@@ -236,7 +281,7 @@ impl Component for VoiceApp {
             Message::ShowDefaults(v) => self.vm.defaults_view = v,
             Message::Speak => {
                 if let Some(effect) = self.vm.on_speak() {
-                    run_effect(context, effect);
+                    run_effect(context, effect, self.engine_progress.clone());
                 }
             }
             Message::SpeakDone(wav) => self.vm.on_speak_done(wav),
@@ -244,7 +289,7 @@ impl Component for VoiceApp {
             Message::PlaybackFailed(wav, err) => self.vm.on_playback_failed(wav, err),
             Message::Save => {
                 if let Some(effect) = self.vm.on_save() {
-                    run_effect(context, effect);
+                    run_effect(context, effect, self.engine_progress.clone());
                 }
             }
             Message::Saved(path) => self.vm.on_saved(path),
@@ -310,7 +355,7 @@ impl Component for VoiceApp {
                 match result {
                     Ok(Some(dir)) => {
                         if let Some(e) = self.vm.export_project(dir) {
-                            run_effect(context, e);
+                            run_effect(context, e, self.engine_progress.clone());
                             if let Some(control) = self.vm.export_control.clone() { export_tick(context, control); }
                         }
                     },
@@ -385,10 +430,11 @@ impl Component for VoiceApp {
         context.window_title("Voice Clock Studio");
         context.window_visuals(WindowVisuals::new().client_size(960.0, 820.0));
         let vm = &self.vm;
-        let interactive = vm.ready() && !vm.busy;
+        let interactive = !vm.busy;
         let editing = interactive && vm.selected_voice.is_some();
-        if vm.schedule_view { return schedule_view(vm, context); }
-        if vm.defaults_view { return defaults_view(vm, context); }
+        let progress = self.engine_progress.lock().map(|s| s.clone()).unwrap_or_default();
+        if vm.schedule_view { return schedule_view(vm, context, &progress); }
+        if vm.defaults_view { return defaults_view(vm, context, &progress); }
         let character_names: Vec<String> = vm.characters.iter()
             .map(|character| character.name.clone()).collect();
         let character_index = character_names.iter()
@@ -409,6 +455,7 @@ impl Component for VoiceApp {
                     .children((
                         TextBlock::new().text(format!("Voice Clock Studio{}", if vm.has_unsaved_changes() { " *" } else { "" })).font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(progress.to_string()).text_wrapping(TextWrapping::Wrap),
                 export_progress(vm, context),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                             Button::new().is_enabled(false).content("音声素材"),
@@ -485,7 +532,7 @@ impl Component for VoiceApp {
                                     .content("WAV保存"),
                             )),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                            Button::new().is_enabled(interactive && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)).content("WAV・Voice Clock Pack 一括出力"),
+                            Button::new().is_enabled(interactive && vm.ready() && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)).content("WAV・Voice Clock Pack 一括出力"),
                         )),
                     )),
             );
@@ -500,7 +547,7 @@ fn voice_list(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
     let rows: Vec<KeyedView> = vm.project.voices.iter().map(|v| {
         let selected = Some(v.id) == vm.selected_voice;
         KeyedView::new(v.id.to_string(), Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
-            .is_enabled(vm.ready() && !vm.busy && !selected)
+            .is_enabled(!vm.busy && !selected)
             .on_click(context.message(Message::VoiceSelected(Some(v.id))))
             .content(format!("{}{} — {}", if selected { "▶ " } else { "" }, v.name, v.file_name)))
     }).collect();
@@ -538,7 +585,7 @@ fn alarm_time_editor(a: &project::Alarm, context: &mut ViewContext<VoiceApp>, ac
 }
 
 fn parameter_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, p: Parameter, label: &str, common: bool) -> View {
-    let active = vm.ready() && !vm.busy && (common || vm.selected_voice.is_some());
+    let active = !vm.busy && (common || vm.selected_voice.is_some());
     let settings = if common { vm.project.synthesis_defaults } else { vm.effective_settings() };
     let (lo, hi) = p.bounds();
     let inherited = !common && p.override_value(vm.overrides).is_none();
@@ -561,7 +608,7 @@ fn synthesis_parameters(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, com
     )).into()
 }
 
-fn defaults_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
+fn defaults_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, progress: &str) -> View {
     let active = vm.ready() && !vm.busy;
     let ids: Vec<u32> = vm.characters.iter().flat_map(|c| c.styles.iter().map(|s| s.id)).collect();
     let labels: Vec<String> = vm.characters.iter().flat_map(|c| c.styles.iter().map(move |s| format!("{} — {}", c.name, s.name))).collect();
@@ -571,6 +618,7 @@ fn defaults_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
             StackPanel::new().spacing(8.0).children((
                 TextBlock::new().text("プロジェクト共通合成設定").font_size(20.0),
                 TextBlock::new().text("個別上書きのない音声に適用されます。"),
+                TextBlock::new().text(progress.to_string()).text_wrapping(TextWrapping::Wrap),
                 Button::new().is_enabled(!vm.busy).on_click(context.message(Message::ShowDefaults(false))).content("音声素材へ戻る"),
                 ComboBox::new().items_source(labels).selected_index(selected).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::SetVoiceStyle(i.and_then(|i| ids.get(i).copied()), true))),
                 synthesis_parameters(vm, context, true),
@@ -599,7 +647,7 @@ fn day_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, day: u8, label: 
     )).into()
 }
 
-fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
+fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, progress: &str) -> View {
     let active = !vm.busy;
     let ids: Vec<_> = vm.project.alarms.iter().map(|a| a.id).collect();
     let selected = ids.iter().position(|id| vm.alarm_draft.as_ref().is_some_and(|a| a.id == *id));
@@ -640,6 +688,7 @@ fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
             StackPanel::new().spacing(8.0).children((
                 TextBlock::new().text(format!("Voice Clock Studio — スケジュール{}", if vm.has_unsaved_changes() { " *" } else { "" })).font_size(20.0),
                 TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(progress.to_string()).text_wrapping(TextWrapping::Wrap),
                 export_progress(vm, context),
                 StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     Button::new().is_enabled(active).on_click(context.message(Message::ShowSchedule(false))).content("音声素材"),
