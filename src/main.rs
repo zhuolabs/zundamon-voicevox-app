@@ -6,7 +6,8 @@ mod project;
 mod preferences;
 mod viewmodel;
 
-use std::sync::Arc;
+use std::{sync::Arc, path::PathBuf};
+use rfd::{FileDialog, MessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use windows_reactor::*;
 use engine::SynthEngine;
 use viewmodel::{Effect, ViewModel, Parameter};
@@ -33,7 +34,6 @@ enum Message {
     VoiceName(String),
     FileName(String),
     ProjectName(String),
-    ProjectPath(String),
     NewVoice,
     ApplyVoice,
     DuplicateVoice,
@@ -41,6 +41,7 @@ enum Message {
     MoveVoice(isize),
     NewProject,
     SaveProject,
+    SaveProjectAs,
     OpenProject,
     ExportProject,
     ProjectSaved(std::path::PathBuf, Vec<u8>),
@@ -64,8 +65,42 @@ enum Message {
     PreviewFailed(String),
 }
 
+#[derive(Clone)]
+enum ProjectAction { New, Open(PathBuf) }
+
 struct VoiceApp {
     vm: ViewModel,
+    after_save: Option<ProjectAction>,
+}
+
+impl VoiceApp {
+    fn perform_action(&mut self, action: ProjectAction, context: &ComponentContext<Self>) {
+        match action {
+            ProjectAction::New => self.vm.new_project(),
+            ProjectAction::Open(path) => {
+                if let Some(e) = self.vm.open_project(path) { run_effect(context, e); }
+            }
+        }
+    }
+    fn request_action(&mut self, action: ProjectAction, context: &ComponentContext<Self>) {
+        if self.vm.busy { return; }
+        if !self.vm.has_unsaved_changes() { self.perform_action(action, context); return; }
+        match MessageDialog::new().set_title("未保存の変更").set_description("変更を保存しますか？\nはい: 保存して続行 / いいえ: 破棄して続行 / キャンセル: 編集を続ける").set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNoCancel).show() {
+            MessageDialogResult::Yes => self.request_save(false, Some(action), context),
+            MessageDialogResult::No => self.perform_action(action, context),
+            _ => {}
+        }
+    }
+    fn request_save(&mut self, save_as: bool, next: Option<ProjectAction>, context: &ComponentContext<Self>) {
+        if self.vm.busy { return; }
+        let path = if !save_as { self.vm.saved_path.clone() } else { None };
+        let path = path.or_else(|| FileDialog::new().add_filter("Voice Clock project", &["json"]).set_file_name("project.voiceproject.json").save_file());
+        let Some(path) = path else { return; };
+        if let Some(e) = self.vm.save_project(path, save_as) {
+            self.after_save = next;
+            run_effect(context, e);
+        }
+    }
 }
 
 /// ViewModel の Effect を背景スレッドで実行し、結果を Message で戻す。
@@ -131,7 +166,7 @@ impl Component for VoiceApp {
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
         let (vm, effect) = ViewModel::new();
         run_effect(context, effect);
-        Self { vm }
+        Self { vm, after_save: None }
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
@@ -168,28 +203,36 @@ impl Component for VoiceApp {
                 }
             }
             Message::Saved(path) => self.vm.on_saved(path),
-            Message::SaveFailed(err) => self.vm.on_save_failed(err),
+            Message::SaveFailed(err) => { self.after_save = None; self.vm.on_save_failed(err); },
             Message::VoiceSelected(Some(id)) => self.vm.select_voice(id),
             Message::VoiceSelected(None) => {},
             Message::VoiceName(v) => { self.vm.voice_name = v; self.vm.sync_voice_text(); },
             Message::FileName(v) => { self.vm.file_name = v; self.vm.sync_voice_text(); },
             Message::ProjectName(v) => { if self.vm.project.name != v { self.vm.project.name = v; self.vm.dirty = true; } },
-            Message::ProjectPath(v) => self.vm.project_path = v,
             Message::NewVoice => self.vm.new_voice(),
             Message::ApplyVoice => self.vm.apply_voice(false),
             Message::DuplicateVoice => self.vm.apply_voice(true),
             Message::DeleteVoice => self.vm.delete_voice(),
             Message::MoveVoice(d) => self.vm.move_voice(d),
-            Message::NewProject => self.vm.new_project(),
-            Message::SaveProject => { if let Some(e) = self.vm.save_project() { run_effect(context, e); } },
-            Message::OpenProject => { if let Some(e) = self.vm.open_project() { run_effect(context, e); } },
+            Message::NewProject => self.request_action(ProjectAction::New, context),
+            Message::SaveProject => self.request_save(false, None, context),
+            Message::SaveProjectAs => self.request_save(true, None, context),
+            Message::OpenProject => {
+                if !self.vm.busy {
+                    if let Some(path) = FileDialog::new().add_filter("Voice Clock project", &["json"]).pick_file() {
+                        self.request_action(ProjectAction::Open(path), context);
+                    }
+                }
+            },
             Message::ExportProject => { if let Some(e) = self.vm.export_project() { run_effect(context, e); } },
             Message::ProjectSaved(path, bytes) => {
+                self.vm.project_path = path.display().to_string();
                 self.vm.saved_path = Some(path.clone());
                 self.vm.saved_bytes = Some(bytes);
                 self.vm.dirty = false;
                 self.vm.on_saved(path.display().to_string());
                 if let Err(e) = preferences::remember(&path) { self.vm.status.push_str(&format!("（復元情報保存失敗: {e}）")); }
+                if let Some(next) = self.after_save.take() { self.perform_action(next, context); }
             },
             Message::ProjectOpened(p, path, bytes) => {
                 self.vm.project_opened(p, path.clone(), bytes);
@@ -261,11 +304,12 @@ impl Component for VoiceApp {
                         StackPanel::new().spacing(5.0).children((
                             TextBlock::new().text("プロジェクト"),
                             TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
-                            TextBox::new().text(vm.project_path.clone()).placeholder_text("プロジェクトJSONのパス").is_enabled(interactive).on_text_changed(context.callback(Message::ProjectPath)),
+                            TextBlock::new().text(if vm.project_path.is_empty() { "未保存のプロジェクト".to_string() } else { vm.project_path.clone() }).text_wrapping(TextWrapping::Wrap),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                                Button::new().is_enabled(interactive && !vm.dirty).on_click(context.message(Message::NewProject)).content("新規"),
-                                Button::new().is_enabled(interactive && !vm.dirty).on_click(context.message(Message::OpenProject)).content("開く"),
-                                Button::new().is_enabled(interactive).on_click(context.message(Message::SaveProject)).content("保存（同じパスは上書き）"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::NewProject)).content("新規"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::OpenProject)).content("開く"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::SaveProject)).content("保存"),
+                                Button::new().is_enabled(interactive).on_click(context.message(Message::SaveProjectAs)).content("名前を付けて保存"),
                             )),
                             TextBlock::new().text(format!("音声一覧（{}件）{}", vm.project.voices.len(), if vm.dirty { "・未保存" } else { "" })),
                             ComboBox::new().items_source(voice_labels).selected_index(voice_index).placeholder_text("音声を選択").horizontal_alignment(HorizontalAlignment::Stretch).is_enabled(interactive).on_selection_changed(context.callback(move |i: Option<usize>| Message::VoiceSelected(i.and_then(|i| voice_ids.get(i).copied())))),

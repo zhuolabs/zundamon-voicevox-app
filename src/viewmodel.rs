@@ -248,27 +248,32 @@ impl ViewModel {
             }
         }
     }
+    pub fn has_unsaved_changes(&self) -> bool { self.dirty || self.alarm_pending() }
+    // Called only after the shell has obtained the user\'s discard/save decision.
     pub fn new_project(&mut self) {
-        if self.dirty || self.alarm_pending() { self.status = "先にプロジェクトを保存してください".into(); return; }
+        if self.busy { return; }
+        self.dirty = false;
         self.project = Project::new();
+        if let Some(c) = self.characters.iter().find(|c| c.name == "ずんだもん").or_else(|| self.characters.first()) { self.project.synthesis_defaults.style_id = default_style_id(&c.styles); }
         self.alarm_draft = None;
         self.project_path.clear();
         self.saved_path = None;
         self.saved_bytes = None;
         self.reset_voice();
     }
-    pub fn save_project(&mut self) -> Option<Effect> {
+    pub fn save_project(&mut self, path: PathBuf, save_as: bool) -> Option<Effect> {
         self.sync_voice_text();
-        if self.busy || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "新しい保存先パスを入力してください".into(); return None; }
-        let path = PathBuf::from(self.project_path.trim());
-        let expected = if self.saved_path.as_ref() == Some(&path) { self.saved_bytes.clone() } else { None };
+        if self.busy { return None; }
+        if self.alarm_pending() { self.apply_alarm(); if self.alarm_pending() { return None; } }
+        if let Err(e) = self.project.validate() { self.status = format!("保存できません: {e}"); return None; }
+        let expected = if !save_as && self.saved_path.as_ref() == Some(&path) { self.saved_bytes.clone() } else { None };
         self.busy = true;
         Some(Effect::SaveProject { project: self.project.clone(), path, expected })
     }
-    pub fn open_project(&mut self) -> Option<Effect> {
-        if self.busy || self.dirty || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "保存済みプロジェクトのパスを入力してください（未保存の変更は先に保存）".into(); return None; }
+    pub fn open_project(&mut self, path: PathBuf) -> Option<Effect> {
+        if self.busy { return None; }
         self.busy = true;
-        Some(Effect::OpenProject { path: PathBuf::from(self.project_path.trim()) })
+        Some(Effect::OpenProject { path })
     }
     pub fn project_opened(&mut self, project: Project, path: PathBuf, bytes: Vec<u8>) {
         self.project_path = path.display().to_string();
