@@ -154,6 +154,10 @@ impl Project {
             ensure!(safe_name(&v.file_name), "不正なWAVファイル名: {}", v.file_name);
             ensure!(names.insert(v.file_name.to_ascii_lowercase()), "ファイル名が重複しています: {}", v.file_name);
         }
+        self.validate_alarms()
+    }
+    pub fn validate_alarms(&self) -> Result<()> {
+        let ids: HashSet<_> = self.voices.iter().map(|v| v.id).collect();
         let mut alarm_ids = HashSet::new();
         for alarm in &self.alarms {
             ensure!(!alarm.id.is_nil() && alarm_ids.insert(alarm.id), "アラームIDが重複または不正です");

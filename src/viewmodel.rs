@@ -125,7 +125,7 @@ impl ViewModel {
         if let Some(a) = candidate.alarms.iter_mut().find(|a| a.id == alarm.id) { *a = alarm; }
         else { candidate.alarms.push(alarm); }
         candidate.alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
-        if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
+        if let Err(e) = candidate.validate_alarms() { self.status = e.to_string(); return; }
         self.project = candidate;
         self.dirty = true;
         self.status = "アラームを反映しました".into();
@@ -241,9 +241,7 @@ impl ViewModel {
         }
     }
     pub fn apply_voice(&mut self, duplicate: bool) {
-        if !self.current_styles().iter().any(|s| s.id == self.selected_style) {
-            self.status = "有効なスタイルを選択してください".into(); return;
-        }
+        if self.busy || self.selected_voice.is_none() { return; }
         let id = if duplicate { Uuid::new_v4() } else { self.selected_voice.unwrap_or_else(Uuid::new_v4) };
         let v = Voice { id, name: self.voice_name.clone(), text: self.text.clone(), style_id: self.selected_style, speed: self.speed,
             file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: Some(self.overrides) };
@@ -252,6 +250,7 @@ impl ViewModel {
         self.project = candidate;
         self.selected_voice = Some(id);
         self.file_name = v.file_name;
+        self.last_wav = None;
         self.dirty = true;
         self.status = "音声一覧を更新しました。プロジェクトを保存してください".into();
     }
@@ -285,6 +284,7 @@ impl ViewModel {
         self.saved_path = None;
         self.saved_bytes = None;
         self.reset_voice();
+        self.status = "新規プロジェクト".into();
     }
     pub fn save_project(&mut self, path: PathBuf, save_as: bool) -> Option<Effect> {
         self.sync_voice_text();
@@ -305,6 +305,7 @@ impl ViewModel {
         self.saved_path = Some(path);
         self.saved_bytes = Some(bytes);
         self.project = project;
+        self.project.alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
         self.alarm_draft = None;
         self.busy = false;
         self.dirty = false;
@@ -341,7 +342,7 @@ impl ViewModel {
     }
 
     pub fn can_speak(&self) -> bool {
-        self.ready() && !self.busy && !self.text.trim().is_empty()
+        self.ready() && !self.busy && self.selected_voice.is_some() && !self.text.trim().is_empty() && self.current_styles().iter().any(|s| s.id == self.selected_style)
     }
 
     pub fn can_save(&self) -> bool {
@@ -394,6 +395,7 @@ impl ViewModel {
     }
 
     pub fn on_text_changed(&mut self, text: String) {
+        if self.busy || self.selected_voice.is_none() { return; }
         if self.text != text { self.last_wav = None; }
         self.text = text;
         self.sync_voice_text();
@@ -413,10 +415,11 @@ impl ViewModel {
     }
 
     pub fn on_speak(&mut self) -> Option<Effect> {
-        if self.busy || self.text.trim().is_empty() {
+        if !self.can_speak() {
             return None;
         }
         let engine = self.engine.clone()?;
+        self.last_wav = None;
         self.busy = true;
         self.status = "合成中…".to_string();
         Some(Effect::SynthesizePlay {
@@ -456,6 +459,33 @@ fn default_style_id(styles: &[StyleInfo]) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn editing_and_selection_preserve_incomplete_voice() {
+        let (mut vm, _) = ViewModel::new();
+        vm.new_voice();
+        let first = vm.selected_voice.unwrap();
+        vm.on_text_changed("朝です".into());
+        vm.new_voice();
+        let second = vm.selected_voice.unwrap();
+        vm.select_voice(first);
+        assert_eq!(vm.text, "朝です");
+        vm.select_voice(second);
+        assert_eq!(vm.text, "");
+        assert!(vm.has_unsaved_changes());
+        assert!(vm.project.validate().is_err());
+    }
+    #[test]
+    fn alarm_edit_not_blocked_by_unfinished_voice() {
+        let (mut vm, _) = ViewModel::new();
+        vm.new_voice();
+        vm.new_alarm();
+        vm.alarm_draft.as_mut().unwrap().name = "起床".into();
+        vm.apply_alarm();
+        assert_eq!(vm.project.alarms.len(), 1);
+        assert!(vm.project.validate().is_err());
+        vm.delete_voice();
+        assert_eq!(vm.project.voices.len(), 1);
+    }
     #[test]
     fn alarm_time_and_duplicate() {
         let (mut vm, _) = ViewModel::new();

@@ -16,6 +16,7 @@ use viewmodel::{Effect, ViewModel, Parameter};
 #[derive(Clone)]
 enum Message {
     CloseGuardInstalled(bool),
+    Noop,
     EngineReady(Arc<SynthEngine>),
     EngineFailed(String),
     TextChanged(String),
@@ -194,6 +195,7 @@ impl Component for VoiceApp {
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
+            Message::Noop => {},
             Message::CloseGuardInstalled(ok) => {
                 if !ok { self.vm.status = "終了時保護を初期化できません。閉じる前に保存してください".into(); }
             },
@@ -232,8 +234,8 @@ impl Component for VoiceApp {
             Message::SaveFailed(err) => { self.after_save = None; self.vm.on_save_failed(err); },
             Message::VoiceSelected(Some(id)) => self.vm.select_voice(id),
             Message::VoiceSelected(None) => {},
-            Message::VoiceName(v) => { self.vm.voice_name = v; self.vm.sync_voice_text(); },
-            Message::FileName(v) => { self.vm.file_name = v; self.vm.sync_voice_text(); },
+            Message::VoiceName(v) => { if !self.vm.busy && self.vm.selected_voice.is_some() { self.vm.voice_name = v; self.vm.sync_voice_text(); } },
+            Message::FileName(v) => { if !self.vm.busy && self.vm.selected_voice.is_some() { self.vm.file_name = v; self.vm.sync_voice_text(); } },
             Message::ProjectName(v) => { if self.vm.project.name != v { self.vm.project.name = v; self.vm.dirty = true; } },
             Message::NewVoice => self.vm.new_voice(),
             Message::ApplyVoice => self.vm.apply_voice(false),
@@ -328,6 +330,7 @@ impl Component for VoiceApp {
         context.window_visuals(WindowVisuals::new().client_size(960.0, 820.0));
         let vm = &self.vm;
         let interactive = vm.ready() && !vm.busy;
+        let editing = interactive && vm.selected_voice.is_some();
         if vm.schedule_view { return schedule_view(vm, context); }
         if vm.defaults_view { return defaults_view(vm, context); }
         let character_names: Vec<String> = vm.characters.iter()
@@ -348,7 +351,7 @@ impl Component for VoiceApp {
                 StackPanel::new()
                     .spacing(8.0)
                     .children((
-                        TextBlock::new().text("Voice Clock Studio").font_size(20.0),
+                        TextBlock::new().text(format!("Voice Clock Studio{}", if vm.has_unsaved_changes() { " *" } else { "" })).font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
                 export_progress(vm, context),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
@@ -376,8 +379,8 @@ impl Component for VoiceApp {
                                 Button::new().is_enabled(interactive).on_click(context.message(Message::MoveVoice(1))).content("↓"),
                             )),
                             TextBlock::new().text("表示名・WAVファイル名"),
-                            TextBox::new().text(vm.voice_name.clone()).placeholder_text("起床など").is_enabled(interactive).on_text_changed(context.callback(Message::VoiceName)),
-                            TextBox::new().text(vm.file_name.clone()).placeholder_text("wake_up.wav").is_enabled(interactive).on_text_changed(context.callback(Message::FileName)),
+                            TextBox::new().text(vm.voice_name.clone()).placeholder_text("起床など").is_enabled(editing).on_text_changed(context.callback(Message::VoiceName)),
+                            TextBox::new().text(vm.file_name.clone()).placeholder_text("wake_up.wav").is_enabled(editing).on_text_changed(context.callback(Message::FileName)),
                         )),
                         TextBlock::new().text("読ませたい文字"),
                         TextBox::new()
@@ -386,7 +389,7 @@ impl Component for VoiceApp {
                             .accepts_return(true)
                             .text_wrapping(TextWrapping::Wrap)
                             .height(94.0)
-                            .is_enabled(interactive)
+                            .is_enabled(editing)
                             .on_text_changed(context.callback(|value: String| {
                                 Message::TextChanged(value)
                             })),
@@ -396,7 +399,7 @@ impl Component for VoiceApp {
                             .selected_index(character_index)
                             .placeholder_text("キャラクターを選択")
                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .is_enabled(interactive)
+                            .is_enabled(editing)
                             .on_selection_changed(context.callback(move |index: Option<usize>| {
                                 Message::CharacterSelected(index.and_then(|i| character_values.get(i).cloned()))
                             })),
@@ -406,11 +409,11 @@ impl Component for VoiceApp {
                             .selected_index(style_index)
                             .placeholder_text("スタイルを選択")
                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .is_enabled(interactive)
+                            .is_enabled(editing)
                             .on_selection_changed(context.callback(move |index: Option<usize>| {
                                 Message::StyleSelected(index.and_then(|i| style_ids.get(i).copied()))
                             })),
-                        Button::new().is_enabled(interactive && vm.overrides.style_id.is_some()).on_click(context.message(Message::SetVoiceStyle(None, false))).content("共通のキャラクター・スタイルに戻す"),
+                        Button::new().is_enabled(editing && vm.overrides.style_id.is_some()).on_click(context.message(Message::SetVoiceStyle(None, false))).content("共通のキャラクター・スタイルに戻す"),
                         synthesis_parameters(vm, context, false),
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
@@ -479,14 +482,14 @@ fn alarm_time_editor(a: &project::Alarm, context: &mut ViewContext<VoiceApp>, ac
 }
 
 fn parameter_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, p: Parameter, label: &str, common: bool) -> View {
-    let active = vm.ready() && !vm.busy;
+    let active = vm.ready() && !vm.busy && (common || vm.selected_voice.is_some());
     let settings = if common { vm.project.synthesis_defaults } else { vm.effective_settings() };
     let (lo, hi) = p.bounds();
     let inherited = !common && p.override_value(vm.overrides).is_none();
     StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
         TextBlock::new().text(format!("{}{}", label, if inherited { "（共通）" } else { "" })),
         NumberBox::new().minimum(lo).maximum(hi).value(Some(p.get(settings))).is_enabled(active)
-            .on_value_changed(context.callback(move |v: Option<f64>| match v { Some(x) if x != p.get(settings) => Message::SetParameter(p, Some(x), common), _ => Message::AlarmSelected(None) })),
+            .on_value_changed(context.callback(move |v: Option<f64>| match v { Some(x) if x != p.get(settings) => Message::SetParameter(p, Some(x), common), _ => Message::Noop })),
         Button::new().is_enabled(active && !common && !inherited).on_click(context.message(Message::SetParameter(p, None, false))).content("共通に戻す"),
     )).into()
 }
@@ -579,7 +582,7 @@ fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
     ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(
         Border::new().padding(Thickness::uniform(16.0)).content(
             StackPanel::new().spacing(8.0).children((
-                TextBlock::new().text("Voice Clock Studio — スケジュール").font_size(20.0),
+                TextBlock::new().text(format!("Voice Clock Studio — スケジュール{}", if vm.has_unsaved_changes() { " *" } else { "" })).font_size(20.0),
                 TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
                 export_progress(vm, context),
                 StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
