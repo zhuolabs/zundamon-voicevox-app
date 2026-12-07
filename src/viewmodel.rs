@@ -98,6 +98,27 @@ impl ViewModel {
         if let Some(v) = self.project.voices.first() { self.alarm_draft = Some(Alarm::new(v.id)); }
         else { self.status = "先に音声を登録してください".into(); }
     }
+    pub fn duplicate_alarm(&mut self) {
+        if self.busy || self.alarm_pending() { return; }
+        if let Some(mut a) = self.alarm_draft.clone() {
+            a.id = Uuid::new_v4();
+            a.name.push_str("（コピー）");
+            self.alarm_draft = Some(a);
+            self.apply_alarm();
+        }
+    }
+    pub fn set_alarm_time_part(&mut self, hour: bool, value: Option<f64>) {
+        if self.busy { return; }
+        let Some(value) = value.filter(|v| v.is_finite()) else { return; };
+        if let Some(a) = &mut self.alarm_draft {
+            let (h, m) = a.time.split_once(':').unwrap_or(("06", "30"));
+            let mut h = h.parse::<u8>().unwrap_or(6);
+            let mut m = m.parse::<u8>().unwrap_or(30);
+            if hour { h = value.round().clamp(0.0,23.0) as u8; }
+            else { m = value.round().clamp(0.0,59.0) as u8; }
+            a.time = format!("{h:02}:{m:02}");
+        }
+    }
     pub fn apply_alarm(&mut self) {
         let Some(alarm) = self.alarm_draft.clone() else { return; };
         let mut candidate = self.project.clone();
@@ -435,6 +456,26 @@ fn default_style_id(styles: &[StyleInfo]) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn alarm_time_and_duplicate() {
+        let (mut vm, _) = ViewModel::new();
+        let id = Uuid::new_v4();
+        vm.project.voices.push(Voice { id, name: "test".into(), text: "test".into(), style_id: 3, speed: 1.0, file_name: "test.wav".into(), overrides: None });
+        vm.new_alarm();
+        vm.alarm_draft.as_mut().unwrap().name = "test".into();
+        vm.set_alarm_time_part(true, Some(22.0));
+        vm.set_alarm_time_part(false, Some(5.0));
+        vm.change_day(7, DayChoice::Off);
+        vm.apply_alarm();
+        assert_eq!(vm.project.alarms[0].time, "22:05");
+        let original = vm.project.alarms[0].clone();
+        vm.duplicate_alarm();
+        assert_eq!(vm.project.alarms.len(), 2);
+        let copy = vm.alarm_draft.as_ref().unwrap();
+        assert_ne!(copy.id, original.id);
+        assert_eq!(copy.weekdays, original.weekdays);
+        assert_eq!(copy.voice_id, original.voice_id);
+    }
     #[test]
     fn common_and_individual_settings() {
         let (mut vm, _) = ViewModel::new();
