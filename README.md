@@ -1,6 +1,6 @@
 # Voice Clock Studio — Windows x64
 
-Windows Reactor 0.100.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。複数の音声素材と曜日別アラームを編集し、WAV と Voice Clock Pack v2 を一括出力する Windows アプリです。Android 側の再生アプリは別プロジェクトです。
+Windows Reactor 0.101.0 (WinUI 3)、VOICEVOX Core 0.17.1、rodio 0.20 を使用。複数の音声素材と曜日別アラームを編集し、WAV と Voice Clock Pack v2 を一括出力する Windows アプリです。Android 側の再生アプリは別プロジェクトです。
 
 v1.0 開発中。実機確認・正式リリース前です。承認済みの [仕様](docs/requirements-v1.0.md)、[進捗](docs/roadmap.md)、[使用説明書](USER_GUIDE.md) を参照してください。CI の結果は [Actions](https://github.com/zhuolabs/zundamon-voicevox-app/actions) から確認できます。
 
@@ -33,7 +33,7 @@ C API バイナリと歌唱専用モデルは不要です。音声モデル等�
 
 本アプリは Framework-dependent 方式です。Windows App Runtime の DLL・言語リソースは同梱せず、PC にインストール済みのランタイムを利用します。既に対応ランタイムがある場合は追加操作は不要です。
 
-起動できない場合は、Microsoft 公式の [Windows App SDK ダウンロード](https://learn.microsoft.com/ja-jp/windows/apps/windows-app-sdk/downloads) を開き、Windows App SDK 2.0 系（2.x、Stable）の Runtime downloads から x64 Installer（WindowsAppRuntimeInstall.exe）を取得して実行してください。その後アプリを再起動します。Windows App Runtime は .NET Desktop Runtime とは別のものです。
+起動できない場合は、Microsoft 公式の [Windows App SDK ダウンロード](https://learn.microsoft.com/ja-jp/windows/apps/windows-app-sdk/downloads) を開き、Windows App Runtime 2.6.4 対応の Windows App SDK（Stable）の Runtime downloads から x64 Installer（WindowsAppRuntimeInstall.exe）を取得して実行してください。その後アプリを再起動します。Windows App Runtime は .NET Desktop Runtime とは別のものです。
 
 MSVC ランタイム不足が報告された場合は [Visual C++ 再頒布可能パッケージ x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) もインストールしてください。ランタイムの自動インストール処理はありません。
 

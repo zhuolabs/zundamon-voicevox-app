@@ -42,3 +42,5 @@
 - [ ] 各画面で処理中の競合操作が無効で、ウィンドウが応答する
 - [ ] Windows 11 x64 実機で全項目を確認し、CIのrun URLと結果を記録する
 
+
+- [ ] windows-reactor 0.101.0 / Windows App Runtime 2.6.4 環境で全項目を回帰確認する
