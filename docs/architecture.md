@@ -1,0 +1,3 @@
+# Voice Studio / Voice Clock
+
+Approved direction (2026-12-07): Voice Studio evolves the existing Windows Rust/windows-reactor VOICEVOX application from single utterances into an editable collection of voice assets. Voice Clock is a separate Android application importing generated audio and assigning it to timed alarms. No synthesis engine is required on Android. Keep project identity and voice identity independent of labels and filenames. Preserve the existing engine and playback components; keep domain models and validation independent of the UI, and perform synthesis and disk IO in background effects. The existing repository name and executable name remain for distribution compatibility initially.

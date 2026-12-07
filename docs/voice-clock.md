@@ -1,0 +1,3 @@
+# Voice Clock (future Android application)
+
+Import Voice Packs using the Android Storage Access Framework; validate before committing to app-private storage. Display imported voices by label and allow selection for each alarm. Alarm stores project UUID plus voice UUID, local time, repeat weekdays, enabled state, playback mode (once or repeating until stopped) and volume. Reimport of the same project replaces audio for matching IDs, preserving alarm bindings; removed voices must be reported as unavailable rather than silently substituted. Handle exact-alarm permissions, notifications, lock screen, reboot, time zone changes and audio focus according to supported Android versions. Do not implement Android in this repository yet.
