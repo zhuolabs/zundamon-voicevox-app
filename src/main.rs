@@ -428,30 +428,30 @@ impl Component for VoiceApp {
 }
 
 fn voice_list(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
-    let rows: Vec<View> = vm.project.voices.iter().map(|v| {
+    let rows: Vec<KeyedView> = vm.project.voices.iter().map(|v| {
         let selected = Some(v.id) == vm.selected_voice;
-        Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
+        KeyedView::new(v.id.to_string(), Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
             .is_enabled(vm.ready() && !vm.busy && !selected)
             .on_click(context.message(Message::VoiceSelected(Some(v.id))))
-            .content(format!("{}{} — {}", if selected { "▶ " } else { "" }, v.name, v.file_name))
+            .content(format!("{}{} — {}", if selected { "▶ " } else { "" }, v.name, v.file_name)))
     }).collect();
     ScrollViewer::new().height(180.0).vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .content(StackPanel::new().spacing(4.0).children(rows)).into()
+        .content(StackPanel::new().spacing(4.0).keyed_children(rows)).into()
 }
 
 fn alarm_list(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
     let mut alarms: Vec<_> = vm.project.alarms.iter().collect();
     alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
-    let rows: Vec<View> = alarms.into_iter().map(|a| {
+    let rows: Vec<KeyedView> = alarms.into_iter().map(|a| {
         let selected = vm.alarm_draft.as_ref().is_some_and(|d| d.id == a.id);
         let days: String = ["月","火","水","木","金","土","日"].iter().enumerate().filter(|(i,_)| a.weekdays.contains(&((*i+1) as u8))).map(|(_,s)| *s).collect::<Vec<_>>().join(" ");
-        Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
+        KeyedView::new(a.id.to_string(), Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
             .is_enabled(!vm.busy && !selected && !vm.alarm_pending())
             .on_click(context.message(Message::AlarmSelected(Some(a.id))))
-            .content(format!("{}{}  {}  [{}]{}", if selected { "▶ " } else { "" }, a.time, a.name, days, if a.enabled { "" } else { "（停止）" }))
+            .content(format!("{}{}  {}  [{}]{}", if selected { "▶ " } else { "" }, a.time, a.name, days, if a.enabled { "" } else { "（停止）" })))
     }).collect();
     ScrollViewer::new().height(180.0).vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .content(StackPanel::new().spacing(4.0).children(rows)).into()
+        .content(StackPanel::new().spacing(4.0).keyed_children(rows)).into()
 }
 
 fn alarm_time_editor(a: &project::Alarm, context: &mut ViewContext<VoiceApp>, active: bool) -> View {
