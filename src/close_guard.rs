@@ -69,3 +69,11 @@ unsafe extern "system" fn close_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize,
     }
     DefSubclassProc(hwnd, msg, wp, lp)
 }
+
+/// Owner-bound native confirmation; Cancel is the default choice.
+pub fn confirm_save(hwnd: Hwnd) -> i32 {
+    let title = wide("未保存の変更");
+    let text = wide("変更を保存しますか？\nはい: 保存して続行 / いいえ: 破棄して続行 / キャンセル: 編集を続ける");
+    // MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), 0x233) }
+}

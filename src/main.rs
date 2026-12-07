@@ -8,7 +8,7 @@ mod close_guard;
 mod viewmodel;
 
 use std::{sync::Arc, path::PathBuf};
-use rfd::{FileDialog, MessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+use windows_pickers::{OpenFilePicker, SaveFilePicker, FolderPicker};
 use windows_reactor::*;
 use engine::SynthEngine;
 use viewmodel::{Effect, ViewModel, Parameter};
@@ -46,6 +46,10 @@ enum Message {
     SaveProject,
     SaveProjectAs,
     OpenProject,
+    OpenPicked(Result<Option<PathBuf>, String>),
+    SavePicked(Result<Option<PathBuf>, String>, bool, Option<ProjectAction>),
+    FolderPicked(Result<Option<PathBuf>, String>),
+    ConfirmAction(ProjectAction, i32),
     ExportProject,
     ExportTick(Arc<project::ExportControl>),
     CancelExport,
@@ -93,22 +97,35 @@ impl VoiceApp {
     fn request_action(&mut self, action: ProjectAction, context: &ComponentContext<Self>) {
         if self.vm.busy { return; }
         if !self.vm.has_unsaved_changes() { self.perform_action(action, context); return; }
-        match MessageDialog::new().set_title("未保存の変更").set_description("変更を保存しますか？\nはい: 保存して続行 / いいえ: 破棄して続行 / キャンセル: 編集を続ける").set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNoCancel).show() {
-            MessageDialogResult::Yes => self.request_save(false, Some(action), context),
-            MessageDialogResult::No => self.perform_action(action, context),
-            _ => {}
+        self.vm.busy = true;
+        if !context.run_window(move |window| Message::ConfirmAction(action, close_guard::confirm_save(window.as_raw()))) {
+            self.vm.busy = false;
+            self.vm.status = "確認ダイアログを表示できません".into();
         }
     }
     fn request_save(&mut self, save_as: bool, next: Option<ProjectAction>, context: &ComponentContext<Self>) {
         if self.vm.busy { return; }
-        let path = if !save_as { self.vm.saved_path.clone() } else { None };
-        let path = path.or_else(|| FileDialog::new().add_filter("Voice Clock project", &["json"]).set_file_name("project.voiceproject.json").save_file());
-        let Some(path) = path else { return; };
+        if !save_as {
+            if let Some(path) = self.vm.saved_path.clone() {
+                self.begin_save(path, false, next, context);
+                return;
+            }
+        }
+        self.vm.busy = true;
+        if !SaveFilePicker::new().title("プロジェクトを保存").filter_extensions("Voice Clock project", ["json"])
+            .suggested_name("project.voiceproject.json").default_extension("json")
+            .request(context, move |result| Message::SavePicked(result.map_err(|e| e.to_string()), save_as, next)) {
+            self.vm.busy = false;
+            self.vm.status = "保存ダイアログを表示できません".into();
+        }
+    }
+    fn begin_save(&mut self, path: PathBuf, save_as: bool, next: Option<ProjectAction>, context: &ComponentContext<Self>) {
         if let Some(e) = self.vm.save_project(path, save_as) {
             self.after_save = next;
             run_effect(context, e);
         }
     }
+
 }
 
 /// ViewModel の Effect を背景スレッドで実行し、結果を Message で戻す。
@@ -247,19 +264,58 @@ impl Component for VoiceApp {
             Message::SaveProjectAs => self.request_save(true, None, context),
             Message::OpenProject => {
                 if !self.vm.busy {
-                    if let Some(path) = FileDialog::new().add_filter("Voice Clock project", &["json"]).pick_file() {
-                        self.request_action(ProjectAction::Open(path), context);
+                    self.vm.busy = true;
+                    if !OpenFilePicker::new().title("プロジェクトを開く").filter_extensions("Voice Clock project", ["json"])
+                        .request(context, |r| Message::OpenPicked(r.map_err(|e| e.to_string()))) {
+                        self.vm.busy = false;
+                        self.vm.status = "ファイル選択を開始できません".into();
                     }
+                }
+            },
+            Message::OpenPicked(result) => {
+                self.vm.busy = false;
+                match result {
+                    Ok(Some(path)) => self.request_action(ProjectAction::Open(path), context),
+                    Ok(None) => {},
+                    Err(e) => self.vm.status = format!("ファイル選択失敗: {e}"),
+                }
+            },
+            Message::ConfirmAction(action, choice) => {
+                self.vm.busy = false;
+                match choice {
+                    6 => self.request_save(false, Some(action), context),
+                    7 => self.perform_action(action, context),
+                    _ => {},
+                }
+            },
+            Message::SavePicked(result, save_as, next) => {
+                self.vm.busy = false;
+                match result {
+                    Ok(Some(path)) => self.begin_save(path, save_as, next, context),
+                    Ok(None) => {},
+                    Err(e) => self.vm.status = format!("保存先選択失敗: {e}"),
                 }
             },
             Message::ExportProject => {
                 if !self.vm.busy {
-                    if let Some(dir) = FileDialog::new().pick_folder() {
+                    self.vm.busy = true;
+                    if !FolderPicker::new().title("一括生成の出力先").request(context, |r| Message::FolderPicked(r.map_err(|e| e.to_string()))) {
+                        self.vm.busy = false;
+                        self.vm.status = "フォルダ選択を開始できません".into();
+                    }
+                }
+            },
+            Message::FolderPicked(result) => {
+                self.vm.busy = false;
+                match result {
+                    Ok(Some(dir)) => {
                         if let Some(e) = self.vm.export_project(dir) {
                             run_effect(context, e);
                             if let Some(control) = self.vm.export_control.clone() { export_tick(context, control); }
                         }
-                    }
+                    },
+                    Ok(None) => {},
+                    Err(e) => self.vm.status = format!("フォルダ選択失敗: {e}"),
                 }
             },
             Message::ExportTick(control) => {
