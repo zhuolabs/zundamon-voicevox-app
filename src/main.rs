@@ -44,6 +44,9 @@ enum Message {
     SaveProjectAs,
     OpenProject,
     ExportProject,
+    ExportTick(Arc<project::ExportControl>),
+    CancelExport,
+    ExportFinished(Result<PathBuf, String>),
     ProjectSaved(std::path::PathBuf, Vec<u8>),
     ProjectOpened(project::Project, std::path::PathBuf, Vec<u8>),
     RestoreFailed(String),
@@ -141,13 +144,10 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
                 Err(e) => Message::SaveFailed(format!("{e:#}")),
             });
         }
-        Effect::Export { engine, project, directory } => {
+        Effect::Export { engine, project, directory, control } => {
             _ = context.spawn_background(move |_| {
                 let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.settings(project.synthesis_defaults).style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
-                match project::export(&project, &directory, |v| engine.synthesize_settings(&v.text, v.settings(project.synthesis_defaults)), &credits) {
-                    Ok(path) => Message::Saved(path.display().to_string()),
-                    Err(e) => Message::SaveFailed(format!("{e:#}")),
-                }
+                Message::ExportFinished(project::export_controlled(&project, &directory, |v| engine.synthesize_settings(&v.text, v.settings(project.synthesis_defaults)), &credits, &control).map_err(|e| format!("{e:#}")) )
             });
         }
         Effect::SaveWav { wav } => {
@@ -157,6 +157,22 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect) {
             });
         }
     }
+}
+
+fn export_tick(context: &ComponentContext<VoiceApp>, control: Arc<project::ExportControl>) {
+    _ = context.spawn_background(move |_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        Message::ExportTick(control)
+    });
+}
+
+fn export_progress(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
+    if let Some(control) = &vm.export_control {
+        StackPanel::new().spacing(6.0).children((
+            TextBlock::new().text(format!("生成済み: {} / {}", vm.export_completed, vm.project.voices.len())),
+            Button::new().is_enabled(!control.cancelled()).on_click(context.message(Message::CancelExport)).content("一括生成をキャンセル"),
+        )).into()
+    } else { TextBlock::new().text("").into() }
 }
 
 impl Component for VoiceApp {
@@ -224,7 +240,35 @@ impl Component for VoiceApp {
                     }
                 }
             },
-            Message::ExportProject => { if let Some(e) = self.vm.export_project() { run_effect(context, e); } },
+            Message::ExportProject => {
+                if !self.vm.busy {
+                    if let Some(dir) = FileDialog::new().pick_folder() {
+                        if let Some(e) = self.vm.export_project(dir) {
+                            run_effect(context, e);
+                            if let Some(control) = self.vm.export_control.clone() { export_tick(context, control); }
+                        }
+                    }
+                }
+            },
+            Message::ExportTick(control) => {
+                if self.vm.export_control.as_ref().is_some_and(|c| Arc::ptr_eq(c, &control)) {
+                    self.vm.export_completed = control.completed();
+                    export_tick(context, control);
+                }
+            },
+            Message::CancelExport => {
+                if let Some(control) = &self.vm.export_control {
+                    control.cancel();
+                    self.vm.status = "キャンセル待機中…".into();
+                }
+            },
+            Message::ExportFinished(result) => {
+                self.vm.export_control = None;
+                match result {
+                    Ok(path) => self.vm.on_saved(path.display().to_string()),
+                    Err(e) => self.vm.on_save_failed(e),
+                }
+            },
             Message::ProjectSaved(path, bytes) => {
                 self.vm.project_path = path.display().to_string();
                 self.vm.saved_path = Some(path.clone());
@@ -297,6 +341,7 @@ impl Component for VoiceApp {
                     .children((
                         TextBlock::new().text("Voice Clock Studio").font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                export_progress(vm, context),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                             Button::new().is_enabled(!vm.busy).on_click(context.message(Message::ShowSchedule(true))).content("スケジュール編集へ"),
                             Button::new().is_enabled(interactive).on_click(context.message(Message::ShowDefaults(true))).content("共通合成設定"),
@@ -486,6 +531,7 @@ fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
             StackPanel::new().spacing(8.0).children((
                 TextBlock::new().text("Voice Clock Studio — スケジュール").font_size(20.0),
                 TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                export_progress(vm, context),
                 Button::new().is_enabled(active).on_click(context.message(Message::ShowSchedule(false))).content("音声・プロジェクト編集へ"),
                 TextBlock::new().text(format!("{}件のアラーム", ids.len())),
                 ComboBox::new().items_source(labels).selected_index(selected).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::AlarmSelected(i.and_then(|i| ids.get(i).copied())))),

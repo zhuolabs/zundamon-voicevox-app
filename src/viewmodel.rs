@@ -24,7 +24,7 @@ pub enum Effect {
     SaveWav { wav: Arc<Vec<u8>> },
     SaveProject { project: Project, path: PathBuf, expected: Option<Vec<u8>> },
     OpenProject { path: PathBuf },
-    Export { engine: Arc<SynthEngine>, project: Project, directory: PathBuf },
+    Export { engine: Arc<SynthEngine>, project: Project, directory: PathBuf, control: Arc<crate::project::ExportControl> },
 }
 
 pub struct ViewModel {
@@ -37,6 +37,8 @@ pub struct ViewModel {
     pub overrides: SynthesisOverrides,
     pub defaults_view: bool,
     pub busy: bool,
+    pub export_control: Option<Arc<crate::project::ExportControl>>,
+    pub export_completed: usize,
     pub last_wav: Option<Arc<Vec<u8>>>,
     pub status: String,
     pub project: Project,
@@ -64,6 +66,8 @@ impl ViewModel {
                 overrides: SynthesisOverrides::default(),
                 defaults_view: false,
                 busy: false,
+                export_control: None,
+                export_completed: 0,
                 last_wav: None,
                 status: "エンジンを読み込み中…".to_string(),
                 project: Project::new(),
@@ -287,7 +291,7 @@ impl ViewModel {
         if let Some(id) = self.project.voices.first().map(|v| v.id) { self.select_voice(id); }
         self.status = "プロジェクトを開きました".into();
     }
-    pub fn export_project(&mut self) -> Option<Effect> {
+    pub fn export_project(&mut self, directory: PathBuf) -> Option<Effect> {
         self.sync_voice_text();
         if self.busy || self.project.voices.is_empty() { return None; }
         if self.alarm_pending() { self.status = "先にアラーム編集を反映してください".into(); return None; }
@@ -295,10 +299,13 @@ impl ViewModel {
         if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.settings(self.project.synthesis_defaults).style_id))) {
             self.status = "利用できないスタイルが含まれています".into(); return None;
         }
-        let directory = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("output"))).unwrap_or_else(|| PathBuf::from("output"));
+        if let Err(e) = self.project.validate() { self.status = e.to_string(); return None; }
+        let control = Arc::new(crate::project::ExportControl::default());
+        self.export_control = Some(control.clone());
+        self.export_completed = 0;
         self.busy = true;
         self.status = "一括合成中…".into();
-        Some(Effect::Export { engine, project: self.project.clone(), directory })
+        Some(Effect::Export { engine, project: self.project.clone(), directory, control })
     }
 
     pub fn ready(&self) -> bool {

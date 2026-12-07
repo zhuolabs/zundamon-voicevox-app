@@ -208,7 +208,27 @@ fn safe_name(name: &str) -> bool {
         && !(upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.as_bytes()[3].is_ascii_digit())
 }
 
-pub fn export(project: &Project, directory: &Path, mut synthesize: impl FnMut(&Voice) -> Result<Vec<u8>>, credits: &[String]) -> Result<PathBuf> {
+#[derive(Default)]
+pub struct ExportControl {
+    cancelled: std::sync::atomic::AtomicBool,
+    completed: std::sync::atomic::AtomicUsize,
+    publish_lock: std::sync::Mutex<()>,
+}
+impl ExportControl {
+    pub fn cancel(&self) {
+        let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool { self.cancelled.load(std::sync::atomic::Ordering::Acquire) }
+    pub fn completed(&self) -> usize { self.completed.load(std::sync::atomic::Ordering::Acquire) }
+    fn check(&self) -> Result<()> { ensure!(!self.cancelled(), "一括生成をキャンセルしました"); Ok(()) }
+}
+#[cfg(test)]
+pub fn export(project: &Project, directory: &Path, synthesize: impl FnMut(&Voice) -> Result<Vec<u8>>, credits: &[String]) -> Result<PathBuf> {
+    export_controlled(project, directory, synthesize, credits, &ExportControl::default())
+}
+pub fn export_controlled(project: &Project, directory: &Path, mut synthesize: impl FnMut(&Voice) -> Result<Vec<u8>>, credits: &[String], control: &ExportControl) -> Result<PathBuf> {
+    control.check()?;
     project.validate()?;
     ensure!(!project.voices.is_empty(), "音声がありません");
     fs::create_dir_all(directory)?;
@@ -227,18 +247,23 @@ pub fn export(project: &Project, directory: &Path, mut synthesize: impl FnMut(&V
     zip.start_file("manifest.json", options)?;
     zip.write_all(&manifest_bytes)?;
     fs::write(root.join("manifest.json"), &manifest_bytes)?;
-    for v in &project.voices {
+    for (i, v) in project.voices.iter().enumerate() {
+        control.check()?;
         let wav = synthesize(v).with_context(|| format!("合成失敗: {}", v.name))?;
+        control.check()?;
         ensure!(wav.len() >= 44 && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE", "WAV形式が不正です");
         let file = format!("voices/{}", v.file_name);
         fs::write(root.join(&file), &wav)?;
         zip.start_file(file, options)?;
         zip.write_all(&wav)?;
+        control.completed.store(i + 1, std::sync::atomic::Ordering::Release);
     }
     zip.finish()?.sync_all()?;
     // Reserve a unique output directory; no previous export is overwritten.
     let dest = directory.join(format!("voice-pack-{}", Uuid::new_v4()));
     if dest.exists() { bail!("出力先が既に存在します"); }
+    let _guard = control.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+    control.check()?;
     fs::rename(&root, &dest)?;
     Ok(dest)
 }
@@ -337,6 +362,21 @@ mod tests {
         let dir = tempfile::tempdir()?;
         assert!(export(&sample(), dir.path(), |_| bail!("test"), &[]).is_err());
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn cancellation_leaves_previous_output_intact() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("previous"), b"keep")?;
+        let control = ExportControl::default();
+        let p = sample();
+        assert!(export_controlled(&p, dir.path(), |_| {
+            control.cancel();
+            Ok(vec![0; 44])
+        }, &[], &control).is_err());
+        assert_eq!(control.completed(), 0);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(fs::read(dir.path().join("previous"))?, b"keep");
         Ok(())
     }
     #[test]
