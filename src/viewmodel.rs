@@ -1,8 +1,18 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
 use std::{sync::Arc, path::PathBuf};
-use crate::project::{Alarm, DayChoice, Project, Voice, SynthesisSettings};
+use crate::project::{Alarm, DayChoice, Project, Voice, SynthesisSettings, SynthesisOverrides};
 use uuid::Uuid;
 use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Parameter { Speed, Pitch, Intonation, Volume, PreSilence, PostSilence }
+impl Parameter {
+    pub fn bounds(self) -> (f64,f64) { match self { Self::Speed => (0.5, 2.0), Self::Pitch => (-0.15, 0.15), Self::Intonation => (0.0, 2.0), Self::Volume => (0.0, 2.0), Self::PreSilence => (0.0, 5.0), Self::PostSilence => (0.0, 5.0) } }
+    pub fn get(self, s: SynthesisSettings) -> f64 { match self { Self::Speed => s.speed, Self::Pitch => s.pitch, Self::Intonation => s.intonation, Self::Volume => s.volume, Self::PreSilence => s.pre_silence, Self::PostSilence => s.post_silence } }
+    pub fn override_value(self, s: SynthesisOverrides) -> Option<f64> { match self { Self::Speed => s.speed, Self::Pitch => s.pitch, Self::Intonation => s.intonation, Self::Volume => s.volume, Self::PreSilence => s.pre_silence, Self::PostSilence => s.post_silence } }
+    fn set_default(self, s: &mut SynthesisSettings, v: f64) { match self { Self::Speed => s.speed = v, Self::Pitch => s.pitch = v, Self::Intonation => s.intonation = v, Self::Volume => s.volume = v, Self::PreSilence => s.pre_silence = v, Self::PostSilence => s.post_silence = v } }
+    fn set_override(self, s: &mut SynthesisOverrides, v: Option<f64>) { match self { Self::Speed => s.speed = v, Self::Pitch => s.pitch = v, Self::Intonation => s.intonation = v, Self::Volume => s.volume = v, Self::PreSilence => s.pre_silence = v, Self::PostSilence => s.post_silence = v } }
+}
 
 pub enum Effect {
     LoadEngine,
@@ -24,6 +34,8 @@ pub struct ViewModel {
     pub selected_style: u32,
     pub text: String,
     pub speed: f64,
+    pub overrides: SynthesisOverrides,
+    pub defaults_view: bool,
     pub busy: bool,
     pub last_wav: Option<Arc<Vec<u8>>>,
     pub status: String,
@@ -47,6 +59,8 @@ impl ViewModel {
                 selected_style: 0,
                 text: String::new(),
                 speed: 1.0,
+                overrides: SynthesisOverrides::default(),
+                defaults_view: false,
                 busy: false,
                 last_wav: None,
                 status: "エンジンを読み込み中…".to_string(),
@@ -105,6 +119,57 @@ impl ViewModel {
         self.status = "曜日別音声を試聴中…".into();
         Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), settings: voice.settings(self.project.synthesis_defaults) })
     }
+    pub fn effective_settings(&self) -> SynthesisSettings { self.overrides.resolve(self.project.synthesis_defaults) }
+    fn sync_style(&mut self) {
+        let s = self.effective_settings();
+        self.speed = s.speed;
+        self.selected_style = s.style_id;
+        self.selected_character = self.characters.iter().find(|c| c.styles.iter().any(|x| x.id == s.style_id)).map(|c| c.name.clone()).unwrap_or_default();
+    }
+    pub fn set_parameter(&mut self, p: Parameter, value: Option<f64>, common: bool) {
+        if self.busy { return; }
+        let (lo,hi) = p.bounds();
+        let value = match value { Some(v) if v.is_finite() => Some(v.clamp(lo,hi)), Some(_) => return, None => None };
+        if common {
+            let Some(value) = value else { return; };
+            if p.get(self.project.synthesis_defaults) == value { return; }
+            p.set_default(&mut self.project.synthesis_defaults, value);
+            self.dirty = true;
+        } else {
+            if p.override_value(self.overrides) == value { return; }
+            p.set_override(&mut self.overrides, value);
+            self.sync_voice_settings();
+        }
+        self.sync_style();
+        self.last_wav = None;
+    }
+    pub fn set_voice_style(&mut self, value: Option<u32>, common: bool) {
+        if self.busy { return; }
+        if let Some(id) = value {
+            if !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == id)) { return; }
+        }
+        if common {
+            let Some(id) = value else { return; };
+            if self.project.synthesis_defaults.style_id == id { return; }
+            self.project.synthesis_defaults.style_id = id;
+            self.dirty = true;
+        } else {
+            if self.overrides.style_id == value { return; }
+            self.overrides.style_id = value;
+            self.sync_voice_settings();
+        }
+        self.sync_style();
+        self.last_wav = None;
+    }
+    fn sync_voice_settings(&mut self) {
+        let s = self.effective_settings();
+        if let Some(v) = self.project.voices.iter_mut().find(|v| Some(v.id) == self.selected_voice) {
+            v.overrides = Some(self.overrides);
+            v.style_id = s.style_id;
+            v.speed = s.speed;
+            self.dirty = true;
+        }
+    }
     pub fn select_voice(&mut self, id: Uuid) {
         if self.selected_voice == Some(id) || self.busy { return; }
         if let Some(v) = self.project.voices.iter().find(|v| v.id == id).cloned() {
@@ -112,15 +177,8 @@ impl ViewModel {
             self.voice_name = v.name;
             self.file_name = v.file_name;
             self.text = v.text;
-            self.speed = v.speed;
-            if let Some(c) = self.characters.iter().find(|c| c.styles.iter().any(|s| s.id == v.style_id)) {
-                self.selected_character = c.name.clone();
-                self.selected_style = v.style_id;
-            } else {
-                self.selected_character.clear();
-                self.selected_style = v.style_id;
-                self.status = "保存されたスタイルが利用できません".into();
-            }
+            self.overrides = v.overrides.unwrap_or(SynthesisOverrides { style_id: Some(v.style_id), speed: Some(v.speed), ..Default::default() });
+            self.sync_style();
             self.last_wav = None;
         }
     }
@@ -129,6 +187,8 @@ impl ViewModel {
         self.voice_name.clear();
         self.file_name = format!("voice_{}.wav", Uuid::new_v4().simple());
         self.text.clear();
+        self.overrides = SynthesisOverrides::default();
+        self.sync_style();
         self.last_wav = None;
     }
     pub fn apply_voice(&mut self, duplicate: bool) {
@@ -137,7 +197,7 @@ impl ViewModel {
         }
         let id = if duplicate { Uuid::new_v4() } else { self.selected_voice.unwrap_or_else(Uuid::new_v4) };
         let v = Voice { id, name: self.voice_name.clone(), text: self.text.clone(), style_id: self.selected_style, speed: self.speed,
-            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: self.project.voices.iter().find(|v| Some(v.id) == self.selected_voice).and_then(|v| v.overrides) };
+            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: Some(self.overrides) };
         let mut candidate = self.project.clone();
         if let Some(existing) = candidate.voices.iter_mut().find(|x| x.id == id) { *existing = v.clone(); } else { candidate.voices.push(v.clone()); }
         if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
@@ -230,8 +290,9 @@ impl ViewModel {
             .or_else(|| self.characters.first());
         if let Some(character) = initial {
             self.selected_character = character.name.clone();
-            self.selected_style = default_style_id(&character.styles);
+            self.project.synthesis_defaults.style_id = default_style_id(&character.styles);
         }
+        self.sync_style();
         self.engine = Some(engine);
         self.status = "準備完了".to_string();
     }
@@ -273,29 +334,16 @@ impl ViewModel {
     }
 
     pub fn on_character_selected(&mut self, name: &str) {
-        if self.selected_character == name {
-            return;
-        }
+        if self.selected_character == name { return; }
         if let Some(character) = self.characters.iter().find(|c| c.name == name) {
-            self.selected_character = character.name.clone();
-            self.selected_style = default_style_id(&character.styles);
-            self.last_wav = None;
+            self.set_voice_style(Some(default_style_id(&character.styles)), false);
         }
     }
-
     pub fn on_style_selected(&mut self, id: u32) {
-        if self.current_styles().iter().any(|style| style.id == id) {
-            if self.selected_style != id { self.last_wav = None; }
-            self.selected_style = id;
-        }
+        if self.current_styles().iter().any(|s| s.id == id) { self.set_voice_style(Some(id), false); }
     }
-
     pub fn on_speed_changed(&mut self, value: Option<f64>) {
-        if let Some(v) = value.filter(|v| v.is_finite()) {
-            let speed = v.clamp(0.5, 2.0);
-            if self.speed != speed { self.last_wav = None; }
-            self.speed = speed;
-        }
+        if value.is_some() { self.set_parameter(Parameter::Speed, value, false); }
     }
 
     pub fn on_speak(&mut self) -> Option<Effect> {
@@ -308,7 +356,7 @@ impl ViewModel {
         Some(Effect::SynthesizePlay {
             engine,
             text: self.text.clone(),
-            settings: SynthesisSettings { style_id: self.selected_style, speed: self.speed, ..self.project.synthesis_defaults },
+            settings: self.effective_settings(),
         })
     }
 
@@ -342,6 +390,20 @@ fn default_style_id(styles: &[StyleInfo]) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn common_and_individual_settings() {
+        let (mut vm, _) = ViewModel::new();
+        vm.set_parameter(Parameter::Speed, Some(1.5), true);
+        assert_eq!(vm.effective_settings().speed, 1.5);
+        vm.set_parameter(Parameter::Speed, Some(0.8), false);
+        vm.set_parameter(Parameter::Speed, Some(1.8), true);
+        assert_eq!(vm.effective_settings().speed, 0.8);
+        vm.set_parameter(Parameter::Speed, None, false);
+        assert_eq!(vm.effective_settings().speed, 1.8);
+        vm.last_wav = Some(Arc::new(vec![1]));
+        vm.set_parameter(Parameter::Pitch, Some(-0.1), false);
+        assert!(vm.last_wav.is_none());
+    }
     #[test]
     fn background_effect_is_send() {
         fn assert_send<T: Send>() {}

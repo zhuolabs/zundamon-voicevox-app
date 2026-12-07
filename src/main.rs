@@ -8,7 +8,7 @@ mod viewmodel;
 use std::sync::Arc;
 use windows_reactor::*;
 use engine::SynthEngine;
-use viewmodel::{Effect, ViewModel};
+use viewmodel::{Effect, ViewModel, Parameter};
 
 #[derive(Clone)]
 enum Message {
@@ -18,6 +18,9 @@ enum Message {
     CharacterSelected(Option<String>),
     StyleSelected(Option<u32>),
     SpeedChanged(Option<f64>),
+    SetParameter(Parameter, Option<f64>, bool),
+    SetVoiceStyle(Option<u32>, bool),
+    ShowDefaults(bool),
     Speak,
     SpeakDone(Vec<u8>),
     SpeakFailed(String),
@@ -134,6 +137,9 @@ impl Component for VoiceApp {
             Message::StyleSelected(Some(id)) => self.vm.on_style_selected(id),
             Message::CharacterSelected(None) | Message::StyleSelected(None) => {},
             Message::SpeedChanged(value) => self.vm.on_speed_changed(value),
+            Message::SetParameter(p, v, common) => self.vm.set_parameter(p, v, common),
+            Message::SetVoiceStyle(v, common) => self.vm.set_voice_style(v, common),
+            Message::ShowDefaults(v) => self.vm.defaults_view = v,
             Message::Speak => {
                 if let Some(effect) = self.vm.on_speak() {
                     run_effect(context, effect);
@@ -200,6 +206,7 @@ impl Component for VoiceApp {
         let vm = &self.vm;
         let interactive = vm.ready() && !vm.busy;
         if vm.schedule_view { return schedule_view(vm, context); }
+        if vm.defaults_view { return defaults_view(vm, context); }
         let character_names: Vec<String> = vm.characters.iter()
             .map(|character| character.name.clone()).collect();
         let character_index = character_names.iter()
@@ -223,7 +230,10 @@ impl Component for VoiceApp {
                     .children((
                         TextBlock::new().text("Voice Clock Studio").font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
-                        Button::new().is_enabled(!vm.busy).on_click(context.message(Message::ShowSchedule(true))).content("スケジュール編集へ"),
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                            Button::new().is_enabled(!vm.busy).on_click(context.message(Message::ShowSchedule(true))).content("スケジュール編集へ"),
+                            Button::new().is_enabled(interactive).on_click(context.message(Message::ShowDefaults(true))).content("共通合成設定"),
+                        )),
                         StackPanel::new().spacing(5.0).children((
                             TextBlock::new().text("プロジェクト"),
                             TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
@@ -277,13 +287,8 @@ impl Component for VoiceApp {
                             .on_selection_changed(context.callback(move |index: Option<usize>| {
                                 Message::StyleSelected(index.and_then(|i| style_ids.get(i).copied()))
                             })),
-                        TextBlock::new().text("速度"),
-                        NumberBox::new()
-                            .minimum(0.5)
-                            .maximum(2.0)
-                            .value(Some(vm.speed))
-                            .is_enabled(interactive)
-                            .on_value_changed(context.callback(Message::SpeedChanged)),
+                        Button::new().is_enabled(interactive && vm.overrides.style_id.is_some()).on_click(context.message(Message::SetVoiceStyle(None, false))).content("共通のキャラクター・スタイルに戻す"),
+                        synthesis_parameters(vm, context, false),
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(8.0)
@@ -308,6 +313,48 @@ impl Component for VoiceApp {
             .content(content)
             .into()
     }
+}
+
+fn parameter_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, p: Parameter, label: &str, common: bool) -> View {
+    let active = vm.ready() && !vm.busy;
+    let settings = if common { vm.project.synthesis_defaults } else { vm.effective_settings() };
+    let (lo, hi) = p.bounds();
+    let inherited = !common && p.override_value(vm.overrides).is_none();
+    StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+        TextBlock::new().text(format!("{}{}", label, if inherited { "（共通）" } else { "" })),
+        NumberBox::new().minimum(lo).maximum(hi).value(Some(p.get(settings))).is_enabled(active)
+            .on_value_changed(context.callback(move |v: Option<f64>| match v { Some(x) if x != p.get(settings) => Message::SetParameter(p, Some(x), common), _ => Message::AlarmSelected(None) })),
+        Button::new().is_enabled(active && !common && !inherited).on_click(context.message(Message::SetParameter(p, None, false))).content("共通に戻す"),
+    )).into()
+}
+
+fn synthesis_parameters(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, common: bool) -> View {
+    StackPanel::new().spacing(6.0).children((
+        parameter_row(vm, context, Parameter::Speed, "話速", common),
+        parameter_row(vm, context, Parameter::Pitch, "音高", common),
+        parameter_row(vm, context, Parameter::Intonation, "抑揚", common),
+        parameter_row(vm, context, Parameter::Volume, "合成音量", common),
+        parameter_row(vm, context, Parameter::PreSilence, "発話前無音（秒）", common),
+        parameter_row(vm, context, Parameter::PostSilence, "発話後無音（秒）", common),
+    )).into()
+}
+
+fn defaults_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
+    let active = vm.ready() && !vm.busy;
+    let ids: Vec<u32> = vm.characters.iter().flat_map(|c| c.styles.iter().map(|s| s.id)).collect();
+    let labels: Vec<String> = vm.characters.iter().flat_map(|c| c.styles.iter().map(move |s| format!("{} — {}", c.name, s.name))).collect();
+    let selected = ids.iter().position(|id| *id == vm.project.synthesis_defaults.style_id);
+    ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(
+        Border::new().padding(Thickness::uniform(16.0)).content(
+            StackPanel::new().spacing(8.0).children((
+                TextBlock::new().text("プロジェクト共通合成設定").font_size(20.0),
+                TextBlock::new().text("個別上書きのない音声に適用されます。"),
+                Button::new().is_enabled(!vm.busy).on_click(context.message(Message::ShowDefaults(false))).content("音声素材へ戻る"),
+                ComboBox::new().items_source(labels).selected_index(selected).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::SetVoiceStyle(i.and_then(|i| ids.get(i).copied()), true))),
+                synthesis_parameters(vm, context, true),
+            ))
+        )
+    ).into()
 }
 
 fn day_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, day: u8, label: &str) -> View {
