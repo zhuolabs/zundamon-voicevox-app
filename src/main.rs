@@ -361,7 +361,7 @@ impl Component for VoiceApp {
                         )),
                         StackPanel::new().spacing(5.0).children((
                             TextBlock::new().text("プロジェクト"),
-                            TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
+                            TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(|v: std::rc::Rc<str>| Message::ProjectName(v.to_string()))),
                             TextBlock::new().text(if vm.project_path.is_empty() { "未保存のプロジェクト".to_string() } else { vm.project_path.clone() }).text_wrapping(TextWrapping::Wrap),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                                 Button::new().is_enabled(interactive).on_click(context.message(Message::NewProject)).content("新規"),
@@ -379,8 +379,8 @@ impl Component for VoiceApp {
                                 Button::new().is_enabled(interactive).on_click(context.message(Message::MoveVoice(1))).content("↓"),
                             )),
                             TextBlock::new().text("表示名・WAVファイル名"),
-                            TextBox::new().text(vm.voice_name.clone()).placeholder_text("起床など").is_enabled(editing).on_text_changed(context.callback(Message::VoiceName)),
-                            TextBox::new().text(vm.file_name.clone()).placeholder_text("wake_up.wav").is_enabled(editing).on_text_changed(context.callback(Message::FileName)),
+                            TextBox::new().text(vm.voice_name.clone()).placeholder_text("起床など").is_enabled(editing).on_text_changed(context.callback(|v: std::rc::Rc<str>| Message::VoiceName(v.to_string()))),
+                            TextBox::new().text(vm.file_name.clone()).placeholder_text("wake_up.wav").is_enabled(editing).on_text_changed(context.callback(|v: std::rc::Rc<str>| Message::FileName(v.to_string()))),
                         )),
                         TextBlock::new().text("読ませたい文字"),
                         TextBox::new()
@@ -390,8 +390,8 @@ impl Component for VoiceApp {
                             .text_wrapping(TextWrapping::Wrap)
                             .height(94.0)
                             .is_enabled(editing)
-                            .on_text_changed(context.callback(|value: String| {
-                                Message::TextChanged(value)
+                            .on_text_changed(context.callback(|value: std::rc::Rc<str>| {
+                                Message::TextChanged(value.to_string())
                             })),
                         TextBlock::new().text("キャラクター"),
                         ComboBox::new()
@@ -553,7 +553,7 @@ fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
         let voice_index = voice_ids.iter().position(|id| *id == a.voice_id);
         StackPanel::new().spacing(8.0).children((
             TextBlock::new().text("アラーム名・時刻 (HH:mm)"),
-            TextBox::new().text(a.name.clone()).is_enabled(active).on_text_changed(context.callback(Message::AlarmName)),
+            TextBox::new().text(a.name.clone()).is_enabled(active).on_text_changed(context.callback(|v: std::rc::Rc<str>| Message::AlarmName(v.to_string()))),
             alarm_time_editor(a, context, active),
             TextBlock::new().text("基本音声"),
             ComboBox::new().items_source(voice_labels).selected_index(voice_index).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::AlarmVoice(i.and_then(|i| voice_ids.get(i).copied())))),
