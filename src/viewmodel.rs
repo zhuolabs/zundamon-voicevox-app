@@ -1,6 +1,6 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
 use std::{sync::Arc, path::PathBuf};
-use crate::project::{Project, Voice};
+use crate::project::{Alarm, DayChoice, Project, Voice};
 use uuid::Uuid;
 use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
 
@@ -34,6 +34,8 @@ pub struct ViewModel {
     pub file_name: String,
     pub project_path: String,
     pub dirty: bool,
+    pub alarm_draft: Option<Alarm>,
+    pub schedule_view: bool,
 }
 
 impl ViewModel {
@@ -55,11 +57,55 @@ impl ViewModel {
                 file_name: format!("voice_{}.wav", Uuid::new_v4().simple()),
                 project_path: String::new(),
                 dirty: false,
+                alarm_draft: None,
+                schedule_view: false,
             },
             Effect::LoadEngine,
         )
     }
 
+    pub fn alarm_pending(&self) -> bool {
+        self.alarm_draft.as_ref().is_some_and(|a| !self.project.alarms.iter().any(|v| v == a))
+    }
+    pub fn select_alarm(&mut self, id: Uuid) {
+        if self.alarm_draft.as_ref().is_some_and(|a| a.id == id) { return; }
+        if self.alarm_pending() { self.status = "編集中のアラームを反映または取消してください".into(); return; }
+        self.alarm_draft = self.project.alarms.iter().find(|a| a.id == id).cloned();
+    }
+    pub fn new_alarm(&mut self) {
+        if self.alarm_pending() { self.status = "編集中のアラームを反映または取消してください".into(); return; }
+        if let Some(v) = self.project.voices.first() { self.alarm_draft = Some(Alarm::new(v.id)); }
+        else { self.status = "先に音声を登録してください".into(); }
+    }
+    pub fn apply_alarm(&mut self) {
+        let Some(alarm) = self.alarm_draft.clone() else { return; };
+        let mut candidate = self.project.clone();
+        if let Some(a) = candidate.alarms.iter_mut().find(|a| a.id == alarm.id) { *a = alarm; }
+        else { candidate.alarms.push(alarm); }
+        candidate.alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+        if let Err(e) = candidate.validate() { self.status = e.to_string(); return; }
+        self.project = candidate;
+        self.dirty = true;
+        self.status = "アラームを反映しました".into();
+    }
+    pub fn delete_alarm(&mut self) {
+        if let Some(a) = self.alarm_draft.take() {
+            self.project.alarms.retain(|x| x.id != a.id);
+            self.dirty = true;
+        }
+    }
+    pub fn change_day(&mut self, day: u8, choice: DayChoice) {
+        if let Some(a) = &mut self.alarm_draft { a.set_day(day, choice); }
+    }
+    pub fn preview_alarm(&mut self, day: u8) -> Option<Effect> {
+        if self.busy { return None; }
+        let id = self.alarm_draft.as_ref()?.effective_voice(day)?;
+        let voice = self.project.voices.iter().find(|v| v.id == id)?;
+        let engine = self.engine.clone()?;
+        self.busy = true;
+        self.status = "曜日別音声を試聴中…".into();
+        Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), style_id: voice.style_id, speed: voice.speed })
+    }
     pub fn select_voice(&mut self, id: Uuid) {
         if self.selected_voice == Some(id) || self.busy { return; }
         if let Some(v) = self.project.voices.iter().find(|v| v.id == id).cloned() {
@@ -104,6 +150,9 @@ impl ViewModel {
     }
     pub fn delete_voice(&mut self) {
         if let Some(id) = self.selected_voice {
+            if self.project.alarms.iter().any(|a| a.references(id)) || self.alarm_draft.as_ref().is_some_and(|a| a.references(id)) {
+                self.status = "アラームで使用中の音声です。先に参照を解除してください".into(); return;
+            }
             self.project.voices.retain(|v| v.id != id);
             self.dirty = true;
             self.new_voice();
@@ -118,23 +167,25 @@ impl ViewModel {
         }
     }
     pub fn new_project(&mut self) {
-        if self.dirty { self.status = "先にプロジェクトを保存してください".into(); return; }
+        if self.dirty || self.alarm_pending() { self.status = "先にプロジェクトを保存してください".into(); return; }
         self.project = Project::new();
+        self.alarm_draft = None;
         self.project_path.clear();
         self.new_voice();
     }
     pub fn save_project(&mut self) -> Option<Effect> {
-        if self.busy || self.project_path.trim().is_empty() { self.status = "新しい保存先パスを入力してください".into(); return None; }
+        if self.busy || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "新しい保存先パスを入力してください".into(); return None; }
         self.busy = true;
         Some(Effect::SaveProject { project: self.project.clone(), path: PathBuf::from(self.project_path.trim()) })
     }
     pub fn open_project(&mut self) -> Option<Effect> {
-        if self.busy || self.dirty || self.project_path.trim().is_empty() { self.status = "保存済みプロジェクトのパスを入力してください（未保存の変更は先に保存）".into(); return None; }
+        if self.busy || self.dirty || self.alarm_pending() || self.project_path.trim().is_empty() { self.status = "保存済みプロジェクトのパスを入力してください（未保存の変更は先に保存）".into(); return None; }
         self.busy = true;
         Some(Effect::OpenProject { path: PathBuf::from(self.project_path.trim()) })
     }
     pub fn project_opened(&mut self, project: Project) {
         self.project = project;
+        self.alarm_draft = None;
         self.busy = false;
         self.dirty = false;
         self.new_voice();
@@ -143,6 +194,7 @@ impl ViewModel {
     }
     pub fn export_project(&mut self) -> Option<Effect> {
         if self.busy || self.project.voices.is_empty() { return None; }
+        if self.alarm_pending() { self.status = "先にアラーム編集を反映してください".into(); return None; }
         let engine = self.engine.clone()?;
         if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.style_id))) {
             self.status = "利用できないスタイルが含まれています".into(); return None;

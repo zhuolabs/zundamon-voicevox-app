@@ -41,6 +41,22 @@ enum Message {
     ExportProject,
     ProjectSaved(String),
     ProjectOpened(project::Project),
+    ShowSchedule(bool),
+    AlarmSelected(Option<uuid::Uuid>),
+    NewAlarm,
+    ApplyAlarm,
+    DeleteAlarm,
+    CancelAlarm,
+    AlarmName(String),
+    AlarmTime(String),
+    AlarmVoice(Option<uuid::Uuid>),
+    AlarmEnabled(bool),
+    AlarmRepeat(bool),
+    AlarmVolume(Option<f64>),
+    AlarmDay(u8, project::DayChoice),
+    PreviewDay(u8),
+    PreviewDone,
+    PreviewFailed(String),
 }
 
 struct VoiceApp {
@@ -150,14 +166,40 @@ impl Component for VoiceApp {
             Message::ExportProject => { if let Some(e) = self.vm.export_project() { run_effect(context, e); } },
             Message::ProjectSaved(path) => { self.vm.dirty = false; self.vm.on_saved(path); },
             Message::ProjectOpened(p) => self.vm.project_opened(p),
+            Message::ShowSchedule(v) => self.vm.schedule_view = v,
+            Message::AlarmSelected(Some(id)) => self.vm.select_alarm(id),
+            Message::AlarmSelected(None) => {},
+            Message::NewAlarm => self.vm.new_alarm(),
+            Message::ApplyAlarm => self.vm.apply_alarm(),
+            Message::DeleteAlarm => self.vm.delete_alarm(),
+            Message::CancelAlarm => self.vm.alarm_draft = None,
+            Message::AlarmName(v) => { if let Some(a) = &mut self.vm.alarm_draft { a.name = v; } },
+            Message::AlarmTime(v) => { if let Some(a) = &mut self.vm.alarm_draft { a.time = v; } },
+            Message::AlarmVoice(Some(v)) => { if let Some(a) = &mut self.vm.alarm_draft { a.voice_id = v; } },
+            Message::AlarmVoice(None) => {},
+            Message::AlarmEnabled(v) => { if let Some(a) = &mut self.vm.alarm_draft { a.enabled = v; } },
+            Message::AlarmRepeat(v) => { if let Some(a) = &mut self.vm.alarm_draft { a.playback_mode = if v { project::PlaybackMode::RepeatUntilStopped } else { project::PlaybackMode::Once }; } },
+            Message::AlarmVolume(v) => { if let (Some(a), Some(v)) = (&mut self.vm.alarm_draft, v.filter(|v| v.is_finite())) { a.volume = v.clamp(0.0, 100.0).round() as u8; } },
+            Message::AlarmDay(day, choice) => self.vm.change_day(day, choice),
+            Message::PreviewDay(day) => {
+                if let Some(Effect::SynthesizePlay { engine, text, style_id, speed }) = self.vm.preview_alarm(day) {
+                    _ = context.spawn_background(move |_| match engine.synthesize(&text, style_id, speed).and_then(playback::play_wav) {
+                        Ok(()) => Message::PreviewDone,
+                        Err(e) => Message::PreviewFailed(format!("{e:#}")),
+                    });
+                }
+            },
+            Message::PreviewDone => { self.vm.busy = false; self.vm.status = "試聴完了".into(); },
+            Message::PreviewFailed(e) => self.vm.on_speak_failed(e),
         }
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
-        context.window_title("Voice Studio");
+        context.window_title("Voice Clock Studio");
         context.window_visuals(WindowVisuals::new().client_size(650.0, 780.0));
         let vm = &self.vm;
         let interactive = vm.ready() && !vm.busy;
+        if vm.schedule_view { return schedule_view(vm, context); }
         let character_names: Vec<String> = vm.characters.iter()
             .map(|character| character.name.clone()).collect();
         let character_index = character_names.iter()
@@ -179,8 +221,9 @@ impl Component for VoiceApp {
                 StackPanel::new()
                     .spacing(8.0)
                     .children((
-                        TextBlock::new().text("Voice Studio").font_size(20.0),
+                        TextBlock::new().text("Voice Clock Studio").font_size(20.0),
                         TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                        Button::new().content("スケジュール編集へ").is_enabled(!vm.busy).on_click(context.message(Message::ShowSchedule(true))),
                         StackPanel::new().spacing(5.0).children((
                             TextBlock::new().text("プロジェクト"),
                             TextBox::new().text(vm.project.name.clone()).is_enabled(interactive).on_text_changed(context.callback(Message::ProjectName)),
@@ -256,7 +299,7 @@ impl Component for VoiceApp {
                             )),
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                             Button::new().content("音声一覧に反映").is_enabled(interactive).on_click(context.message(Message::ApplyVoice)),
-                            Button::new().content("WAV・Voice Pack 一括出力").is_enabled(interactive && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)),
+                            Button::new().content("WAV・Voice Clock Pack 一括出力").is_enabled(interactive && !vm.project.voices.is_empty()).on_click(context.message(Message::ExportProject)),
                         )),
                     )),
             );
@@ -265,6 +308,79 @@ impl Component for VoiceApp {
             .content(content)
             .into()
     }
+}
+
+fn day_row(vm: &ViewModel, context: &mut ViewContext<VoiceApp>, day: u8, label: &str) -> View {
+    use project::DayChoice;
+    let Some(a) = &vm.alarm_draft else { return TextBlock::new().text("").into(); };
+    let mut choices = vec![DayChoice::Off, DayChoice::Default];
+    let mut labels = vec!["鳴らさない".to_string(), "基本音声".to_string()];
+    for v in &vm.project.voices { choices.push(DayChoice::Voice(v.id)); labels.push(v.name.clone()); }
+    let index = choices.iter().position(|c| *c == a.day_choice(day));
+    StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+        TextBlock::new().text(label.to_string()),
+        ComboBox::new().items_source(labels).selected_index(index).is_enabled(!vm.busy)
+            .on_selection_changed(context.callback(move |i: Option<usize>| {
+                match i.and_then(|i| choices.get(i).copied()) {
+                    Some(c) => Message::AlarmDay(day, c),
+                    None => Message::AlarmSelected(None),
+                }
+            })),
+        Button::new().content("試聴").is_enabled(vm.ready() && !vm.busy && a.effective_voice(day).is_some()).on_click(context.message(Message::PreviewDay(day))),
+    )).into()
+}
+
+fn schedule_view(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
+    let active = !vm.busy;
+    let ids: Vec<_> = vm.project.alarms.iter().map(|a| a.id).collect();
+    let labels: Vec<String> = vm.project.alarms.iter().map(|a| format!("{}  {}{}", a.time, a.name, if a.enabled { "" } else { "（停止）" })).collect();
+    let selected = ids.iter().position(|id| vm.alarm_draft.as_ref().is_some_and(|a| a.id == *id));
+    let editor: View = if let Some(a) = &vm.alarm_draft {
+        let voice_ids: Vec<_> = vm.project.voices.iter().map(|v| v.id).collect();
+        let voice_labels: Vec<String> = vm.project.voices.iter().map(|v| v.name.clone()).collect();
+        let voice_index = voice_ids.iter().position(|id| *id == a.voice_id);
+        StackPanel::new().spacing(8.0).children((
+            TextBlock::new().text("アラーム名・時刻 (HH:mm)"),
+            TextBox::new().text(a.name.clone()).is_enabled(active).on_text_changed(context.callback(Message::AlarmName)),
+            TextBox::new().text(a.time.clone()).is_enabled(active).on_text_changed(context.callback(Message::AlarmTime)),
+            TextBlock::new().text("基本音声"),
+            ComboBox::new().items_source(voice_labels).selected_index(voice_index).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::AlarmVoice(i.and_then(|i| voice_ids.get(i).copied())))),
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                Button::new().content(if a.enabled { "有効（クリックで停止）" } else { "停止中（クリックで有効）" }).is_enabled(active).on_click(context.message(Message::AlarmEnabled(!a.enabled))),
+                Button::new().content(if a.playback_mode == project::PlaybackMode::Once { "一回再生" } else { "繰り返し再生" }).is_enabled(active).on_click(context.message(Message::AlarmRepeat(a.playback_mode == project::PlaybackMode::Once))),
+            )),
+            TextBlock::new().text("再生音量（%）"),
+            NumberBox::new().minimum(0.0).maximum(100.0).value(Some(a.volume as f64)).is_enabled(active).on_value_changed(context.callback(Message::AlarmVolume)),
+            StackPanel::new().spacing(6.0).children((
+                    day_row(vm, context, 1, "月曜日"),
+                    day_row(vm, context, 2, "火曜日"),
+                    day_row(vm, context, 3, "水曜日"),
+                    day_row(vm, context, 4, "木曜日"),
+                    day_row(vm, context, 5, "金曜日"),
+                    day_row(vm, context, 6, "土曜日"),
+                    day_row(vm, context, 7, "日曜日"),
+            )),
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                Button::new().content("アラームに反映").is_enabled(active).on_click(context.message(Message::ApplyAlarm)),
+                Button::new().content("取消").is_enabled(active).on_click(context.message(Message::CancelAlarm)),
+                Button::new().content("削除").is_enabled(active && selected.is_some()).on_click(context.message(Message::DeleteAlarm)),
+            )),
+        )).into()
+    } else { TextBlock::new().text("アラームを追加・選択してください").into() };
+    ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(
+        Border::new().padding(Thickness::uniform(16.0)).content(
+            StackPanel::new().spacing(8.0).children((
+                TextBlock::new().text("Voice Clock Studio — スケジュール").font_size(20.0),
+                TextBlock::new().text(vm.status.clone()).text_wrapping(TextWrapping::Wrap),
+                Button::new().content("音声・プロジェクト編集へ").is_enabled(active).on_click(context.message(Message::ShowSchedule(false))),
+                TextBlock::new().text(format!("{}件のアラーム", ids.len())),
+                ComboBox::new().items_source(labels).selected_index(selected).is_enabled(active).on_selection_changed(context.callback(move |i: Option<usize>| Message::AlarmSelected(i.and_then(|i| ids.get(i).copied())))),
+                Button::new().content("アラーム追加").is_enabled(active && !vm.project.voices.is_empty()).on_click(context.message(Message::NewAlarm)),
+                editor,
+                Button::new().content("Voice Clock Pack 一括出力").is_enabled(vm.ready() && active && !vm.project.voices.is_empty() && !vm.alarm_pending()).on_click(context.message(Message::ExportProject)),
+            ))
+        )
+    ).into()
 }
 
 fn main() {
