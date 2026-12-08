@@ -50,6 +50,8 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     testImplementation(libs.junit)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation(libs.junit)
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

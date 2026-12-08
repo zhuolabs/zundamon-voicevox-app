@@ -14,6 +14,15 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.AtomicFile
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zhuolabs.voiceclock.pack.PackException
@@ -41,6 +50,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -48,6 +58,9 @@ import org.junit.runner.RunWith
 class PackStoreTest {
     private lateinit var directory: File
     private lateinit var context: ContextWrapper
+
+    @get:Rule
+    val compose = createEmptyComposeRule()
 
     @Before
     fun setUp() {
@@ -183,6 +196,52 @@ class PackStoreTest {
             AtomicFile(stateFile).delete()
             snapshot.directory.deleteRecursively()
             shell("input keyevent KEYCODE_WAKEUP")
+        }
+    }
+
+    @Test
+    fun showsImportedScheduleAndCreditsInTheApp() {
+        enableSystemAlarm()
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = PackStore(app)
+        val scheduler = AlarmScheduler(app)
+        val stateFile = File(app.filesDir, "clock-state.json")
+        check(!stateFile.exists()) { "The display test requires a fresh emulator app installation" }
+        val snapshot = store.activate(store.stage(pack("display", alarm())))
+        val zone = ZoneId.systemDefault()
+        val upcoming = requireNotNull(nextBatch(snapshot.pack, Instant.now(), zone))
+        val timeLabel = upcoming.instant.atZone(zone).format(DateTimeFormatter.ofPattern("M月d日 HH:mm"))
+        val voiceLabel = "起床 · ${upcoming.occurrences.single().voice.name}"
+
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                awaitText(voiceLabel)
+                compose.onNodeWithText("受入プロジェクト").assertIsDisplayed()
+                compose.onNodeWithText("次のアラーム").assertIsDisplayed()
+                compose.onNodeWithText(timeLabel).assertIsDisplayed()
+
+                compose.onNodeWithText("一時停止").performClick()
+                awaitText("一時停止中")
+                compose.onNodeWithText("再開").performClick()
+                awaitText(voiceLabel)
+
+                val schedule = compose.onNode(hasScrollAction())
+                for (label in listOf("月曜日  月曜", "火曜日  通常", "日曜日  停止", "VOICEVOX:ずんだもん")) {
+                    schedule.performScrollToNode(hasText(label))
+                    compose.onNodeWithText(label).assertIsDisplayed()
+                }
+            }
+        } finally {
+            store.setPaused(true)
+            scheduler.reschedule()
+            AtomicFile(stateFile).delete()
+            snapshot.directory.deleteRecursively()
+        }
+    }
+
+    private fun awaitText(text: String) {
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
         }
     }
 
