@@ -24,7 +24,7 @@ internal class AlarmScheduler(private val context: Context) {
     fun notificationAllowed() = context.getSystemService(NotificationManager::class.java)
         .areNotificationsEnabled() && PlaybackService.channelEnabled(context)
 
-    fun reschedule() = synchronized(scheduleLock) {
+    fun reschedule(): Unit = synchronized(scheduleLock) {
         val store = PackStore(context)
         val snapshot = store.current()
         val batch = snapshot?.let { nextBatch(it.pack, Instant.now(), ZoneId.systemDefault()) }
