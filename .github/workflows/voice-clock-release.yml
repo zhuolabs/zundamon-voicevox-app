@@ -47,7 +47,7 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           win="Voice-Clock-Studio-$version-windows-x64.zip"
           apk="Voice-Clock-Android-$version.apk"
-          (cd studio && sha256sum --check SHA256SUMS.txt && zip "../$win" ./*)
+          (cd studio && sed 's/\r$//' SHA256SUMS.txt | sha256sum --check && zip "../$win" ./*)
           mv android/Voice-Clock-Android.apk "$apk"
           sha256sum "$win" "$apk" > SHA256SUMS.txt
           if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -60,11 +60,13 @@ jobs:
           fi
           if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]; then
             gh release upload "$TAG" "$win" "$apk" SHA256SUMS.txt --clobber
+            for asset in "$win" "$apk" SHA256SUMS.txt; do
+              digest=$(sha256sum "$asset" | cut -d' ' -f1)
+              gh api --paginate "repos/$GH_REPO/releases" |
+                jq -es --arg tag "$TAG" --arg name "$asset" --arg digest "sha256:$digest" \
+                'any(.[][]; .tag_name == $tag and .draft and .prerelease and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest))'
+            done
             gh release edit "$TAG" --draft=false --prerelease
           fi
-          for asset in "$win" "$apk" SHA256SUMS.txt; do
-            digest=$(sha256sum "$asset" | cut -d' ' -f1)
-            gh api "repos/$GH_REPO/releases/tags/$TAG" |
-              jq -e --arg name "$asset" --arg digest "sha256:$digest" \
-              '(.draft == false) and (.prerelease == true) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)'
-          done
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '(.draft == false) and .prerelease and (.assets | length == 3)' |
+            grep -qx true
