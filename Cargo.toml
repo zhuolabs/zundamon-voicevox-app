@@ -10,10 +10,9 @@ typed_floats = "1"
 rodio = "0.20"
 anyhow = "1"
 
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+voice-clock-pack = { path = "crates/voice-clock-pack" }
 uuid = { version = "1", features = ["v4", "serde"] }
-zip = { version = "2", default-features = false }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

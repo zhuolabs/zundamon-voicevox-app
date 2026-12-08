@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashSet}, fs, io::Write, path::{Path, PathBuf}};
 use uuid::Uuid;
 
+mod pack;
+pub use pack::{stage_pack, Manifest, PackVoice, MAX_ARCHIVE};
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SynthesisSettings {
@@ -158,18 +161,7 @@ impl Project {
     }
     pub fn validate_alarms(&self) -> Result<()> {
         let ids: HashSet<_> = self.voices.iter().map(|v| v.id).collect();
-        let mut alarm_ids = HashSet::new();
-        for alarm in &self.alarms {
-            ensure!(!alarm.id.is_nil() && alarm_ids.insert(alarm.id), "アラームIDが重複または不正です");
-            ensure!(!alarm.name.trim().is_empty() && valid_time(&alarm.time), "アラーム名と時刻（HH:mm）を確認してください");
-            ensure!(alarm.volume <= 100 && ids.contains(&alarm.voice_id), "音量または基本音声が不正です");
-            let days: HashSet<_> = alarm.weekdays.iter().copied().collect();
-            ensure!(!days.is_empty() && days.len() == alarm.weekdays.len() && days.iter().all(|d| (1..=7).contains(d)), "曜日の指定が不正です");
-            for (day, voice) in &alarm.weekday_voice_ids {
-                ensure!(days.iter().any(|d| d.to_string() == *day) && ids.contains(voice), "曜日別音声の参照が不正です");
-            }
-        }
-        Ok(())
+        validate_alarms(&self.alarms, &ids)
     }
     pub fn load(path: &Path) -> Result<Self> {
         Self::decode(&fs::read(path)?)
@@ -201,6 +193,21 @@ impl Project {
         Ok(bytes)
     }
 }
+fn validate_alarms(alarms: &[Alarm], ids: &HashSet<Uuid>) -> Result<()> {
+    let mut alarm_ids = HashSet::new();
+    for alarm in alarms {
+        ensure!(!alarm.id.is_nil() && alarm_ids.insert(alarm.id), "アラームIDが重複または不正です");
+        ensure!(!alarm.name.trim().is_empty() && valid_time(&alarm.time), "アラーム名と時刻（HH:mm）を確認してください");
+        ensure!(alarm.volume <= 100 && ids.contains(&alarm.voice_id), "音量または基本音声が不正です");
+        let days: HashSet<_> = alarm.weekdays.iter().copied().collect();
+        ensure!(!days.is_empty() && days.len() == alarm.weekdays.len() && days.iter().all(|d| (1..=7).contains(d)), "曜日の指定が不正です");
+        for (day, voice) in &alarm.weekday_voice_ids {
+            ensure!(days.iter().any(|d| d.to_string() == *day) && ids.contains(voice), "曜日別音声の参照が不正です");
+        }
+    }
+    Ok(())
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
@@ -243,12 +250,7 @@ pub fn export_controlled(project: &Project, directory: &Path, mut synthesize: im
     fs::create_dir(root.join("voices"))?;
     let mut zip = zip::ZipWriter::new(fs::File::create(root.join("schedule.voiceclock.zip"))?);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let entries: Vec<_> = project.voices.iter().map(|v| serde_json::json!({
-        "id": v.id, "name": v.name, "text": v.text, "file": format!("voices/{}", v.file_name),
-        "style_id": v.settings(project.synthesis_defaults).style_id, "speed": v.settings(project.synthesis_defaults).speed, "synthesis": v.settings(project.synthesis_defaults)
-    })).collect();
-    let manifest = serde_json::json!({"version":2,"project_id":project.id,"name":project.name,"voices":entries,"alarms":project.alarms,"credits":credits});
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_bytes = serde_json::to_vec_pretty(&Manifest::from_project(project, credits))?;
     zip.start_file("manifest.json", options)?;
     zip.write_all(&manifest_bytes)?;
     fs::write(root.join("manifest.json"), &manifest_bytes)?;
@@ -421,6 +423,12 @@ mod tests {
             Ok(pcm_fixture(if v.id == base { 100 } else { 200 }))
         }, &["VOICEVOX:ずんだもん".into()], &control)?;
         assert_eq!(control.completed(), 2);
+        let staged = tempfile::tempdir_in(temp.path())?;
+        let imported = stage_pack(&out.join("schedule.voiceclock.zip"), staged.path())?;
+        assert_eq!(imported.project_id, p.id);
+        assert_eq!(imported.alarms[0].effective_voice(1), Some(monday_id));
+        assert_eq!(imported.alarms[0].effective_voice(7), None);
+        assert_eq!(fs::read(staged.path().join("voices/monday.wav"))?, pcm_fixture(200));
         let mut zip = zip::ZipArchive::new(fs::File::open(out.join("schedule.voiceclock.zip"))?)?;
         assert_eq!(zip.len(), 3);
         let mut manifest = Vec::new();
@@ -446,6 +454,28 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn import_rejects_unsafe_or_incomplete_archives() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let manifest = serde_json::to_vec(&Manifest::from_project(&sample(), &[]))?;
+        for (index, entry_name) in ["../escaped.wav", "voices/other.wav", "voices/wake.wav"].into_iter().enumerate() {
+            let source = temp.path().join(format!("invalid-{index}.zip"));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&source)?);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", options)?;
+            zip.write_all(&manifest)?;
+            zip.start_file(entry_name, options)?;
+            let wav = if index == 2 { vec![0; 44] } else { pcm_fixture(100) };
+            zip.write_all(&wav)?;
+            zip.finish()?;
+            let stage = tempfile::tempdir_in(temp.path())?;
+            assert!(stage_pack(&source, stage.path()).is_err());
+            assert!(!stage.path().join("manifest.json").exists());
+            assert!(!temp.path().join("escaped.wav").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn zip_and_wav_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
