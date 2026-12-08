@@ -10,7 +10,7 @@ use std::{
 use uuid::Uuid;
 use zip::ZipArchive;
 
-const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
+pub const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
 const MAX_AUDIO: u64 = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MAX_VOICES: usize = 512;

@@ -5,7 +5,7 @@ use std::{collections::{BTreeMap, HashSet}, fs, io::Write, path::{Path, PathBuf}
 use uuid::Uuid;
 
 mod pack;
-pub use pack::{stage_pack, Manifest, PackVoice, MAX_ARCHIVE};
+pub use pack::{stage_pack, Manifest, PackVoice, MAX_ARCHIVE, MAX_MANIFEST};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
