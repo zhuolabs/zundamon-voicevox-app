@@ -2,7 +2,7 @@
 
 mod engine;
 mod playback;
-mod project;
+use voice_clock_pack as project;
 mod preferences;
 mod close_guard;
 mod viewmodel;

@@ -4,3 +4,5 @@
 /output/
 /dist/
 /smoke-output/
+
+/crates/*/target/
