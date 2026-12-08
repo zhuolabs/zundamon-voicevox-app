@@ -20,22 +20,25 @@ printf '%s\n' "$seed_result"
 grep -Fq 'OK (1 test)' <<< "$seed_result"
 trigger=$(sed -n 's/^INSTRUMENTATION_STATUS: voiceClockRebootAlarmMillis=\([0-9]*\)$/\1/p' <<< "$seed_result")
 [[ "$trigger" =~ ^[0-9]+$ ]]
-before_boot=$(adb shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')
+# Keep the app out of Android's stopped state after instrumentation exits.
+adb shell am start -W -n "$package/.MainActivity"
+before_boot=$(adb shell settings get global boot_count | tr -d '\r')
+[[ "$before_boot" =~ ^[0-9]+$ ]]
 
 adb reboot
 timeout 120 adb wait-for-device
 deadline=$((SECONDS + 150))
 while (( SECONDS < deadline )); do
-    boot_id=$(adb shell cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r' || true)
+    boot_count=$(adb shell settings get global boot_count 2>/dev/null | tr -d '\r' || true)
     booted=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
-    if [[ -n "$boot_id" && "$boot_id" != "$before_boot" && "$booted" == 1 ]]; then
+    if [[ "$boot_count" =~ ^[0-9]+$ && "$booted" == 1 ]] && (( boot_count > before_boot )); then
         adb shell input keyevent KEYCODE_WAKEUP
         adb shell wm dismiss-keyguard
         break
     fi
     sleep 2
 done
-[[ -n "$boot_id" && "$boot_id" != "$before_boot" && "$booted" == 1 ]]
+[[ "$boot_count" =~ ^[0-9]+$ && "$booted" == 1 ]] && (( boot_count > before_boot ))
 
 # Query the OS without launching Voice Clock or an instrumentation process.
 deadline=$((SECONDS + 45))
