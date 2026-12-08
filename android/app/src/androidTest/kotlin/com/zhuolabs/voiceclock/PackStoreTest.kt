@@ -2,10 +2,17 @@ package com.zhuolabs.voiceclock
 
 import android.Manifest
 import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ContextWrapper
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
+import android.util.AtomicFile
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zhuolabs.voiceclock.pack.PackException
@@ -15,6 +22,10 @@ import java.nio.ByteOrder
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.json.JSONArray
@@ -54,7 +65,7 @@ class PackStoreTest {
     @Test
     fun importsAndReplacesStudioPackThroughNativeLibrary() {
         val store = PackStore(context)
-        val initial = store.activate(store.stage(pack("original", withAlarm = true)))
+        val initial = store.activate(store.stage(pack("original", alarm())))
         val restored = requireNotNull(PackStore(context).current())
         val beforeMonday = Instant.parse("2026-12-07T06:29:00Z")
         val monday = requireNotNull(nextBatch(restored.pack, beforeMonday, ZoneOffset.UTC))
@@ -68,7 +79,7 @@ class PackStoreTest {
 
         store.setPaused(true)
         assertTrue(PackStore(context).paused)
-        val replacement = store.activate(store.stage(pack("replacement", withAlarm = false)))
+        val replacement = store.activate(store.stage(pack("replacement")))
         assertNotEquals(initial.generation, replacement.generation)
         assertFalse(initial.directory.exists())
         assertNull(nextBatch(requireNotNull(PackStore(context).current()).pack, beforeMonday, ZoneOffset.UTC))
@@ -80,9 +91,9 @@ class PackStoreTest {
     @Test
     fun rejectsBrokenUpdateWithoutChangingTheActivePack() {
         val store = PackStore(context)
-        val initial = store.activate(store.stage(pack("original", withAlarm = true)))
+        val initial = store.activate(store.stage(pack("original", alarm())))
         assertThrows(PackException.Invalid::class.java) {
-            store.stage(pack("missing-audio", withAlarm = false, includeAudio = false))
+            store.stage(pack("missing-audio", includeAudio = false))
         }
         val restored = requireNotNull(PackStore(context).current())
         assertEquals(initial.generation, restored.generation)
@@ -94,16 +105,11 @@ class PackStoreTest {
 
     @Test
     fun systemAlarmIsCancelledOnPauseAndPackReplacement() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("verifySystemAlarm") == "true")
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        automation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
-        automation.executeShellCommand("appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow").let {
-            ParcelFileDescriptor.AutoCloseInputStream(it).use { output -> output.readBytes() }
-        }
+        enableSystemAlarm()
         val store = PackStore(context)
         val scheduler = AlarmScheduler(context)
         val manager = context.getSystemService(AlarmManager::class.java)
-        val original = store.activate(store.stage(pack("original", withAlarm = true)))
+        val original = store.activate(store.stage(pack("original", alarm())))
         val expected = requireNotNull(nextBatch(original.pack, Instant.now(), ZoneId.systemDefault()))
             .instant.toEpochMilli()
         assertTrue(scheduler.exactAllowed())
@@ -121,13 +127,82 @@ class PackStoreTest {
             scheduler.reschedule()
             awaitSystemAlarm(manager, expected)
 
-            store.activate(store.stage(pack("replacement", withAlarm = false)))
+            store.activate(store.stage(pack("replacement")))
             scheduler.reschedule()
             awaitSystemAlarm(manager, null)
         } finally {
             store.setPaused(true)
             scheduler.reschedule()
         }
+    }
+
+    @Test
+    fun scheduledAlarmStartsPlaybackWithScreenOffAndNotificationStopsIt() {
+        enableSystemAlarm()
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = PackStore(app)
+        val scheduler = AlarmScheduler(app)
+        val notificationManager = app.getSystemService(NotificationManager::class.java)
+        val audioManager = app.getSystemService(AudioManager::class.java)
+        val power = app.getSystemService(PowerManager::class.java)
+        val stateFile = File(app.filesDir, "clock-state.json")
+        check(!stateFile.exists()) { "The playback test requires a fresh emulator app installation" }
+
+        // Leave at least 20 seconds to import, arm the alarm and turn off the screen.
+        val scheduled = ZonedDateTime.now().plusSeconds(20).truncatedTo(ChronoUnit.MINUTES).plusMinutes(1)
+        val time = scheduled.format(DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT))
+        val snapshot = store.activate(store.stage(pack("playback", alarm(time, listOf(scheduled.dayOfWeek.value), repeat = true))))
+        val service = Intent(app, PlaybackService::class.java)
+        fun playingAlarm() = audioManager.activePlaybackConfigurations.any {
+            it.audioAttributes.usage == AudioAttributes.USAGE_ALARM
+        }
+        fun notification() = notificationManager.activeNotifications.firstOrNull {
+            it.notification.extras.getCharSequence(Notification.EXTRA_TITLE) == "起床"
+        }?.notification
+
+        try {
+            scheduler.reschedule()
+            awaitSystemAlarm(app.getSystemService(AlarmManager::class.java), scheduled.toInstant().toEpochMilli())
+            shell("input keyevent KEYCODE_SLEEP")
+            awaitCondition("Emulator screen did not turn off") { !power.isInteractive }
+            val untilAlarm = (scheduled.toInstant().toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(0)
+            awaitCondition("Scheduled playback did not start", untilAlarm + 15_000) {
+                notification() != null && playingAlarm()
+            }
+            assertFalse(power.isInteractive)
+            val stop = requireNotNull(notification()).actions.single { it.title == "停止" }
+            stop.actionIntent.send()
+            awaitCondition("Playback or its notification remained after stop") {
+                notification() == null && !playingAlarm()
+            }
+        } finally {
+            app.stopService(service)
+            store.setPaused(true)
+            scheduler.reschedule()
+            AtomicFile(stateFile).delete()
+            snapshot.directory.deleteRecursively()
+            shell("input keyevent KEYCODE_WAKEUP")
+        }
+    }
+
+    private fun enableSystemAlarm() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("verifySystemAlarm") == "true")
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        shell("appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow")
+    }
+
+    private fun shell(command: String) {
+        val result = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
+        ParcelFileDescriptor.AutoCloseInputStream(result).use { it.readBytes() }
+    }
+
+    private fun awaitCondition(message: String, timeout: Long = 5_000, ready: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeout
+        while (!ready() && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(50)
+        }
+        assertTrue(message, ready())
     }
 
     private fun awaitSystemAlarm(manager: AlarmManager, expected: Long?) {
@@ -141,15 +216,18 @@ class PackStoreTest {
         assertEquals(expected, scheduled())
     }
 
-    private fun pack(fileName: String, withAlarm: Boolean, includeAudio: Boolean = true): Uri {
+    private fun alarm(time: String = "06:30", days: List<Int> = listOf(1, 2), repeat: Boolean = false): JSONObject {
+        val overrides = JSONObject().apply { if (1 in days) put("1", MONDAY) }
+        return JSONObject().put("id", ALARM).put("name", "起床")
+            .put("time", time).put("weekdays", JSONArray(days)).put("voice_id", BASE)
+            .put("enabled", true).put("playback_mode", if (repeat) "repeat_until_stopped" else "once")
+            .put("volume", 100).put("weekday_voice_ids", overrides)
+    }
+
+    private fun pack(fileName: String, alarm: JSONObject? = null, includeAudio: Boolean = true): Uri {
         val file = File(directory, "$fileName.voiceclock.zip")
         val alarms = JSONArray()
-        if (withAlarm) {
-            alarms.put(JSONObject().put("id", ALARM).put("name", "起床")
-                .put("time", "06:30").put("weekdays", JSONArray(listOf(1, 2)))
-                .put("voice_id", BASE).put("enabled", true).put("playback_mode", "once")
-                .put("volume", 100).put("weekday_voice_ids", JSONObject().put("1", MONDAY)))
-        }
+        if (alarm != null) alarms.put(alarm)
         val manifest = JSONObject().put("version", 2).put("project_id", PROJECT)
             .put("name", "受入プロジェクト").put("alarms", alarms)
             .put("credits", JSONArray(listOf("VOICEVOX:ずんだもん")))
@@ -174,10 +252,13 @@ class PackStoreTest {
         closeEntry()
     }
 
-    private fun wav(): ByteArray = ByteBuffer.allocate(46).order(ByteOrder.LITTLE_ENDIAN)
-        .put("RIFF".toByteArray()).putInt(38).put("WAVEfmt ".toByteArray()).putInt(16)
-        .putShort(1).putShort(1).putInt(24000).putInt(48000).putShort(2).putShort(16)
-        .put("data".toByteArray()).putInt(2).putShort(0).array()
+    private fun wav(): ByteArray {
+        val samples = ByteArray(48_000)
+        return ByteBuffer.allocate(44 + samples.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(36 + samples.size).put("WAVEfmt ".toByteArray()).putInt(16)
+            .putShort(1).putShort(1).putInt(24000).putInt(48000).putShort(2).putShort(16)
+            .put("data".toByteArray()).putInt(samples.size).put(samples).array()
+    }
 
     private companion object {
         const val PROJECT = "345c5256-43cb-4d49-a64e-22ab64ac7af1"
