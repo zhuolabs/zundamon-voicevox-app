@@ -1,7 +1,11 @@
 package com.zhuolabs.voiceclock
 
+import android.Manifest
+import android.app.AlarmManager
 import android.content.ContextWrapper
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zhuolabs.voiceclock.pack.PackException
@@ -9,6 +13,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -22,6 +27,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,6 +90,55 @@ class PackStoreTest {
         assertEquals(1, restored.pack.alarms.size)
         assertTrue(File(restored.directory, "voices/base.wav").isFile)
         assertEquals(listOf(initial.directory), File(context.filesDir, "packs").listFiles()?.toList())
+    }
+
+    @Test
+    fun systemAlarmIsCancelledOnPauseAndPackReplacement() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("verifySystemAlarm") == "true")
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        automation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        automation.executeShellCommand("appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow").let {
+            ParcelFileDescriptor.AutoCloseInputStream(it).use { output -> output.readBytes() }
+        }
+        val store = PackStore(context)
+        val scheduler = AlarmScheduler(context)
+        val manager = context.getSystemService(AlarmManager::class.java)
+        val original = store.activate(store.stage(pack("original", withAlarm = true)))
+        val expected = requireNotNull(nextBatch(original.pack, Instant.now(), ZoneId.systemDefault()))
+            .instant.toEpochMilli()
+        assertTrue(scheduler.exactAllowed())
+        assertTrue(scheduler.notificationAllowed())
+
+        try {
+            scheduler.reschedule()
+            awaitSystemAlarm(manager, expected)
+
+            store.setPaused(true)
+            scheduler.reschedule()
+            awaitSystemAlarm(manager, null)
+
+            store.setPaused(false)
+            scheduler.reschedule()
+            awaitSystemAlarm(manager, expected)
+
+            store.activate(store.stage(pack("replacement", withAlarm = false)))
+            scheduler.reschedule()
+            awaitSystemAlarm(manager, null)
+        } finally {
+            store.setPaused(true)
+            scheduler.reschedule()
+        }
+    }
+
+    private fun awaitSystemAlarm(manager: AlarmManager, expected: Long?) {
+        fun scheduled() = manager.nextAlarmClock
+            ?.takeIf { it.showIntent.creatorPackage == context.packageName }
+            ?.triggerTime
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (scheduled() != expected && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(50)
+        }
+        assertEquals(expected, scheduled())
     }
 
     private fun pack(fileName: String, withAlarm: Boolean, includeAudio: Boolean = true): Uri {
