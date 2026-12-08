@@ -22,12 +22,17 @@ trigger=$(sed -n 's/^INSTRUMENTATION_STATUS: voiceClockRebootAlarmMillis=\([0-9]
 [[ "$trigger" =~ ^[0-9]+$ ]]
 # Keep the app out of Android's stopped state after instrumentation exits.
 adb shell am start -W -n "$package/.MainActivity"
-# ADB reboots immediately, so flush the test-granted app-op before rebooting.
-adb shell cmd appops write-settings
+package_state=$(adb shell dumpsys package "$package")
+grep -Eq 'User 0: .*stopped=false .*notLaunched=false' <<< "$package_state"
+adb shell input keyevent KEYCODE_HOME
 before_boot=$(adb shell settings get global boot_count | tr -d '\r')
 [[ "$before_boot" =~ ^[0-9]+$ ]]
 
-adb reboot
+# Reboot through Android so it can flush package and permission state on shutdown.
+# The shell may disconnect before the power command can return.
+if ! reboot_output=$(timeout 90 adb shell svc power reboot 2>&1); then
+    printf '%s\n' "$reboot_output"
+fi
 timeout 120 adb wait-for-device
 deadline=$((SECONDS + 150))
 while (( SECONDS < deadline )); do
