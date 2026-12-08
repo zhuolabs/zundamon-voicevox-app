@@ -22,6 +22,8 @@ trigger=$(sed -n 's/^INSTRUMENTATION_STATUS: voiceClockRebootAlarmMillis=\([0-9]
 [[ "$trigger" =~ ^[0-9]+$ ]]
 # Keep the app out of Android's stopped state after instrumentation exits.
 adb shell am start -W -n "$package/.MainActivity"
+# ADB reboots immediately, so flush the test-granted app-op before rebooting.
+adb shell cmd appops write-settings
 before_boot=$(adb shell settings get global boot_count | tr -d '\r')
 [[ "$before_boot" =~ ^[0-9]+$ ]]
 
@@ -51,5 +53,8 @@ while (( SECONDS < deadline )); do
     sleep 2
 done
 sed -n '/Next alarm clock information:/,+6p' <<< "$alarm_state"
+adb shell cmd appops get "$package" SCHEDULE_EXACT_ALARM || true
+adb shell dumpsys package "$package" | grep -E 'stopped=|POST_NOTIFICATIONS' || true
+adb logcat -d -s VoiceClock AndroidRuntime | tail -40 || true
 echo 'Android did not restore the alarm after reboot.' >&2
 exit 1
