@@ -22,8 +22,8 @@ android {
     }
     buildFeatures.compose = true
     sourceSets.named("main") {
-        java.srcDir("build/generated/uniffi/kotlin")
-        jniLibs.srcDir("build/generated/uniffi/jniLibs")
+        kotlin.directories += "build/generated/uniffi/kotlin"
+        jniLibs.directories += "build/generated/uniffi/jniLibs"
     }
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
 }
