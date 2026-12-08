@@ -1,0 +1,70 @@
+name: Publish Voice Clock Windows and Android
+on:
+  push:
+    tags: ['voice-clock-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-clock-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    uses: ./.github/workflows/windows-verify.yml
+  android:
+    uses: ./.github/workflows/android-build.yml
+    with:
+      release: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zundamon-voicevox-app-windows-x64
+          path: studio
+      - uses: actions/download-artifact@v4
+        with:
+          name: voice-clock-signed-apk
+          path: android
+      - name: Attach Windows ZIP and signed APK to the preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#voice-clock-v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          win="Voice-Clock-Studio-$version-windows-x64.zip"
+          apk="Voice-Clock-Android-$version.apk"
+          (cd studio && sha256sum --check SHA256SUMS.txt && zip "../$win" ./*)
+          mv android/Voice-Clock-Android.apk "$apk"
+          sha256sum "$win" "$apk" > SHA256SUMS.txt
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --prerelease \
+              --title "Voice Clock $version — Windows + Android" --notes-file - <<'NOTES'
+          Voice Clock Studio の Windows x64 ZIP と、Voice Clock の署名済み Android APK です。
+
+          Windows Studioで作成した Voice Clock Pack v2 をAndroidで取り込み、予定を確認・再生できます。Windows版の実機検証状況は同梱の実機チェックリストを参照してください。
+          NOTES
+          fi
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$TAG" "$win" "$apk" SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --draft=false --prerelease
+          fi
+          for asset in "$win" "$apk" SHA256SUMS.txt; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            gh api "repos/$GH_REPO/releases/tags/$TAG" |
+              jq -e --arg name "$asset" --arg digest "sha256:$digest" \
+              '(.draft == false) and (.prerelease == true) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)'
+          done
