@@ -12,7 +12,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-Gradleは `build-rust.sh` を実行し、UniFFIのKotlinバインディングとarm64-v8a・x86_64のネイティブライブラリを生成します。
+Gradleは `build-rust.sh` を実行し、UniFFIのKotlinバインディングとarm64-v8a・x86_64のネイティブライブラリを生成します。Android CIではエミュレーター上でもUniFFIからパックを取り込み、不正なパックの拒否と再取り込み時の置換をテストします。
 
 ## 0.9の実機受入
 

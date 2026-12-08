@@ -53,6 +53,28 @@ jobs:
           name: voice-clock-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - name: Enable emulator acceleration
+        if: ${{ !inputs.release }}
+        run: |
+          if [[ -c /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+      - name: Verify pack import and replacement on Android emulator
+        if: ${{ !inputs.release }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          emulator-boot-timeout: 240
+          script: cd android && ./gradlew :app:connectedDebugAndroidTest
+      - name: Upload Android emulator test results
+        if: ${{ !inputs.release && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-clock-emulator-test-results
+          path: android/app/build/outputs/androidTest-results/connected/
+          if-no-files-found: ignore
       - name: Build release APK
         if: inputs.release
         working-directory: android
