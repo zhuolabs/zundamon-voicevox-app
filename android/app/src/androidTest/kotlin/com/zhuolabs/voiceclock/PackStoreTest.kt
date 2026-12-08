@@ -9,6 +9,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -183,6 +184,24 @@ class PackStoreTest {
             snapshot.directory.deleteRecursively()
             shell("input keyevent KEYCODE_WAKEUP")
         }
+    }
+
+    @Test
+    fun seedSystemAlarmForReboot() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("seedRebootAlarm") == "true")
+        enableSystemAlarm()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext
+        val store = PackStore(app)
+        check(!File(app.filesDir, "clock-state.json").exists()) { "The reboot test requires a fresh emulator app installation" }
+
+        val scheduled = ZonedDateTime.now().plusHours(1).truncatedTo(ChronoUnit.MINUTES)
+        val time = scheduled.format(DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT))
+        store.activate(store.stage(pack("reboot", alarm(time, listOf(scheduled.dayOfWeek.value)))))
+        AlarmScheduler(app).reschedule()
+        val expected = scheduled.toInstant().toEpochMilli()
+        awaitSystemAlarm(app.getSystemService(AlarmManager::class.java), expected)
+        instrumentation.sendStatus(2, Bundle().apply { putLong("voiceClockRebootAlarmMillis", expected) })
     }
 
     private fun enableSystemAlarm() {
