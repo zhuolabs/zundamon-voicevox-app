@@ -8,6 +8,7 @@ windows-reactor = "=0.101.0"
 voicevox_core = { git = "https://github.com/VOICEVOX/voicevox_core", tag = "0.17.1", features = ["load-onnxruntime"] }
 typed_floats = "1"
 rodio = "0.20"
+hound = "3.5"
 anyhow = "1"
 
 serde_json = "1"

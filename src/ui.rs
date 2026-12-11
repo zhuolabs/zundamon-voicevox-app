@@ -382,6 +382,16 @@ fn voice_editor(vm: &ViewModel, context: &mut ViewContext<VoiceApp>) -> View {
                     context
                         .callback(|value: std::rc::Rc<str>| Message::FileName(value.to_string())),
                 ),
+            ComboBox::new()
+                .header("読み上げ前のチャイム")
+                .items_source(["鳴らさない", "鳴らす"])
+                .selected_index(usize::from(vm.voice_chime()))
+                .is_enabled(editing)
+                .on_selection_changed(context.callback(|index| match index {
+                    Some(0) => Message::SetVoiceChime(false),
+                    Some(1) => Message::SetVoiceChime(true),
+                    _ => Message::Noop,
+                })),
             TextBlock::new().text(format!("キャラクター・スタイル（{style_source}）")),
             ComboBox::new()
                 .header("キャラクター")

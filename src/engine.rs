@@ -134,10 +134,11 @@ impl SynthEngine {
     pub fn synthesize(&self, text: &str, style_id: u32, speed_scale: f64) -> anyhow::Result<Vec<u8>> {
         self.synthesize_settings(text, SynthesisSettings { style_id, speed: speed_scale, ..Default::default() })
     }
+    #[cfg(test)]
     pub fn synthesize_settings(&self, text: &str, settings: SynthesisSettings) -> anyhow::Result<Vec<u8>> {
-        self.synthesize_with_progress(text, settings, |_| {})
+        self.synthesize_with_progress(text, settings, false, |_| {})
     }
-    pub fn synthesize_with_progress(&self, text: &str, settings: SynthesisSettings, mut progress: impl FnMut(String)) -> anyhow::Result<Vec<u8>> {
+    pub fn synthesize_with_progress(&self, text: &str, settings: SynthesisSettings, play_chime: bool, mut progress: impl FnMut(String)) -> anyhow::Result<Vec<u8>> {
         settings.validate()?;
         progress("音声エンジンの準備を待機中…".into());
         let mut runtime = self.runtime.lock().map_err(|_| anyhow!("Synthesizer のロックが壊れています"))?;
@@ -151,7 +152,12 @@ impl SynthEngine {
         let wav = synth.synthesis(&query, style)
             .perform()
             .context("音声合成に失敗")?;
-        Ok(wav)
+        drop(runtime);
+        if play_chime {
+            crate::chime::prepend(&wav).context("読み上げ前のチャイムを付けられません")
+        } else {
+            Ok(wav)
+        }
     }
 }
 
