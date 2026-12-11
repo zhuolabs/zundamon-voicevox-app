@@ -8,7 +8,7 @@ Optional `weekday_voice_ids` maps canonical string ISO weekday keys `"1"` throug
 
 ## Optional chime
 
-The editing file can include a boolean `play_chime` on each voice. A missing value defaults to false. When enabled, Studio prepends the chime to the generated WAV before writing the pack. The manifest and Android import format use the existing audio paths.
+The editing file can include a boolean `play_chime` on each voice. Studio enables it for new voices. If the field is absent in an older project, it is read as false. When enabled, Studio prepends the chime to the generated WAV before writing the pack. The manifest and Android import format use the existing audio paths.
 
 ## Synthesis settings
 

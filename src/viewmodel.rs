@@ -258,7 +258,7 @@ impl ViewModel {
         self.selected_voice = Some(id);
         self.voice_name = "新しい音声".into();
         let settings = self.effective_settings();
-        self.project.voices.push(Voice { id, name: self.voice_name.clone(), text: String::new(), style_id: settings.style_id, speed: settings.speed, file_name: self.file_name.clone(), play_chime: false, overrides: Some(self.overrides) });
+        self.project.voices.push(Voice { id, name: self.voice_name.clone(), text: String::new(), style_id: settings.style_id, speed: settings.speed, file_name: self.file_name.clone(), play_chime: true, overrides: Some(self.overrides) });
         self.dirty = true;
     }
     pub fn voice_chime(&self) -> bool {
@@ -546,27 +546,30 @@ mod tests {
     }
 
     #[test]
-    fn chime_is_per_voice_persisted_and_defaults_off_for_older_projects() {
+    fn chime_defaults_on_for_new_voices_and_off_for_older_projects() {
         let (mut vm, _) = ViewModel::new();
         vm.new_voice();
+        let original_id = vm.selected_voice.unwrap();
         vm.on_text_changed("時報です".into());
-        assert!(!vm.voice_chime());
-        vm.last_wav = Some(Arc::new(vec![1]));
-        vm.set_voice_chime(true);
         assert!(vm.voice_chime());
+        vm.last_wav = Some(Arc::new(vec![1]));
+        vm.set_voice_chime(false);
+        assert!(!vm.voice_chime());
         assert!(vm.last_wav.is_none());
 
         vm.apply_voice(true);
-        assert!(vm.voice_chime());
-        assert!(vm.project.voices.iter().all(|voice| voice.play_chime));
+        assert!(!vm.voice_chime());
+        vm.select_voice(original_id);
+        vm.set_voice_chime(true);
         let project = serde_json::to_vec(&vm.project).unwrap();
-        assert!(Project::decode(&project).unwrap().voices[0].play_chime);
+        let reopened = Project::decode(&project).unwrap();
+        assert!(reopened.voices[0].play_chime);
+        assert!(!reopened.voices[1].play_chime);
 
         let mut legacy = serde_json::to_value(&vm.project).unwrap();
         legacy["voices"][0].as_object_mut().unwrap().remove("play_chime");
         let legacy = Project::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(!legacy.voices[0].play_chime);
-        assert!(legacy.voices[1].play_chime);
     }
 
     #[test]
