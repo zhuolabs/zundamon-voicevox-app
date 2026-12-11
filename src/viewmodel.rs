@@ -20,6 +20,7 @@ pub enum Effect {
         engine: Arc<SynthEngine>,
         text: String,
         settings: SynthesisSettings,
+        play_chime: bool,
     },
     SaveWav { wav: Arc<Vec<u8>> },
     SaveProject { project: Project, path: PathBuf, expected: Option<Vec<u8>> },
@@ -176,7 +177,7 @@ impl ViewModel {
         let engine = self.engine.clone()?;
         self.busy = true;
         self.status = "曜日別音声を試聴中…".into();
-        Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), settings: voice.settings(self.project.synthesis_defaults) })
+        Some(Effect::SynthesizePlay { engine, text: voice.text.clone(), settings: voice.settings(self.project.synthesis_defaults), play_chime: voice.play_chime })
     }
     pub fn effective_settings(&self) -> SynthesisSettings { self.overrides.resolve(self.project.synthesis_defaults) }
     fn sync_style(&mut self) {
@@ -257,9 +258,24 @@ impl ViewModel {
         self.selected_voice = Some(id);
         self.voice_name = "新しい音声".into();
         let settings = self.effective_settings();
-        self.project.voices.push(Voice { id, name: self.voice_name.clone(), text: String::new(), style_id: settings.style_id, speed: settings.speed, file_name: self.file_name.clone(), overrides: Some(self.overrides) });
+        self.project.voices.push(Voice { id, name: self.voice_name.clone(), text: String::new(), style_id: settings.style_id, speed: settings.speed, file_name: self.file_name.clone(), play_chime: false, overrides: Some(self.overrides) });
         self.dirty = true;
     }
+    pub fn voice_chime(&self) -> bool {
+        self.project.voices.iter().any(|voice| Some(voice.id) == self.selected_voice && voice.play_chime)
+    }
+
+    pub fn set_voice_chime(&mut self, enabled: bool) {
+        if self.busy { return; }
+        if let Some(voice) = self.project.voices.iter_mut().find(|voice| Some(voice.id) == self.selected_voice) {
+            if voice.play_chime != enabled {
+                voice.play_chime = enabled;
+                self.last_wav = None;
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn sync_voice_text(&mut self) {
         if let Some(v) = self.project.voices.iter_mut().find(|v| Some(v.id) == self.selected_voice) {
             if v.name != self.voice_name || v.text != self.text || v.file_name != self.file_name {
@@ -274,7 +290,7 @@ impl ViewModel {
         if self.busy || self.selected_voice.is_none() { return; }
         let id = if duplicate { Uuid::new_v4() } else { self.selected_voice.unwrap_or_else(Uuid::new_v4) };
         let v = Voice { id, name: self.voice_name.clone(), text: self.text.clone(), style_id: self.selected_style, speed: self.speed,
-            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, overrides: Some(self.overrides) };
+            file_name: if duplicate { format!("voice_{}.wav", id.simple()) } else { self.file_name.clone() }, play_chime: self.voice_chime(), overrides: Some(self.overrides) };
         let mut candidate = self.project.clone();
         if let Some(existing) = candidate.voices.iter_mut().find(|x| x.id == id) { *existing = v.clone(); } else { candidate.voices.push(v.clone()); }
         self.project = candidate;
@@ -468,6 +484,7 @@ impl ViewModel {
             engine,
             text: self.text.clone(),
             settings: self.effective_settings(),
+            play_chime: self.voice_chime(),
         })
     }
 
@@ -527,11 +544,36 @@ mod tests {
         vm.delete_voice();
         assert_eq!(vm.project.voices.len(), 1);
     }
+
+    #[test]
+    fn chime_is_per_voice_persisted_and_defaults_off_for_older_projects() {
+        let (mut vm, _) = ViewModel::new();
+        vm.new_voice();
+        vm.on_text_changed("時報です".into());
+        assert!(!vm.voice_chime());
+        vm.last_wav = Some(Arc::new(vec![1]));
+        vm.set_voice_chime(true);
+        assert!(vm.voice_chime());
+        assert!(vm.last_wav.is_none());
+
+        vm.apply_voice(true);
+        assert!(vm.voice_chime());
+        assert!(vm.project.voices.iter().all(|voice| voice.play_chime));
+        let project = serde_json::to_vec(&vm.project).unwrap();
+        assert!(Project::decode(&project).unwrap().voices[0].play_chime);
+
+        let mut legacy = serde_json::to_value(&vm.project).unwrap();
+        legacy["voices"][0].as_object_mut().unwrap().remove("play_chime");
+        let legacy = Project::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!legacy.voices[0].play_chime);
+        assert!(legacy.voices[1].play_chime);
+    }
+
     #[test]
     fn alarm_time_and_duplicate() {
         let (mut vm, _) = ViewModel::new();
         let id = Uuid::new_v4();
-        vm.project.voices.push(Voice { id, name: "test".into(), text: "test".into(), style_id: 3, speed: 1.0, file_name: "test.wav".into(), overrides: None });
+        vm.project.voices.push(Voice { id, name: "test".into(), text: "test".into(), style_id: 3, speed: 1.0, file_name: "test.wav".into(), play_chime: false, overrides: None });
         vm.new_alarm();
         vm.edit_alarm(|alarm| alarm.name = "test".into());
         vm.set_alarm_time_part(true, Some(22));

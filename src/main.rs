@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod chime;
 mod engine;
 mod playback;
 use voice_clock_pack as project;
@@ -30,6 +31,7 @@ enum Message {
     SpeedChanged(Option<f64>),
     SetParameter(Parameter, Option<f64>, bool),
     SetVoiceStyle(Option<u32>, bool),
+    SetVoiceChime(bool),
     Navigate(Page),
     NavigationModeChanged(NavigationViewDisplayMode),
     EditInvalidAlarm,
@@ -191,9 +193,9 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Ar
                 Err(err) => Message::EngineFailed(format!("{err:#}")),
             });
         }
-        Effect::SynthesizePlay { engine, text, settings } => {
+        Effect::SynthesizePlay { engine, text, settings, play_chime } => {
             _ = context.spawn_background(move |_| {
-                match engine.synthesize_with_progress(&text, settings, |s| set_progress(&progress, s)) {
+                match engine.synthesize_with_progress(&text, settings, play_chime, |s| set_progress(&progress, s)) {
                     Ok(wav) => {
                         set_progress(&progress, "再生中…".into());
                         if let Err(err) = playback::play_wav(wav.clone()) {
@@ -226,7 +228,7 @@ fn run_effect(context: &ComponentContext<VoiceApp>, effect: Effect, progress: Ar
         Effect::Export { engine, project, directory, control } => {
             _ = context.spawn_background(move |_| {
                 let credits: Vec<String> = engine.characters.iter().filter(|c| c.styles.iter().any(|s| project.voices.iter().any(|v| v.settings(project.synthesis_defaults).style_id == s.id))).map(|c| format!("VOICEVOX:{}", c.name)).collect();
-                Message::ExportFinished(project::export_controlled(&project, &directory, |v| engine.synthesize_with_progress(&v.text, v.settings(project.synthesis_defaults), |s| set_progress(&progress, s)), &credits, &control).map_err(|e| format!("{e:#}")) )
+                Message::ExportFinished(project::export_controlled(&project, &directory, |v| engine.synthesize_with_progress(&v.text, v.settings(project.synthesis_defaults), v.play_chime, |s| set_progress(&progress, s)), &credits, &control).map_err(|e| format!("{e:#}")) )
             });
         }
         Effect::SaveWav { wav } => {
@@ -309,6 +311,7 @@ impl Component for VoiceApp {
             Message::SpeedChanged(value) => self.vm.on_speed_changed(value),
             Message::SetParameter(p, v, common) => self.vm.set_parameter(p, v, common),
             Message::SetVoiceStyle(v, common) => self.vm.set_voice_style(v, common),
+            Message::SetVoiceChime(enabled) => self.vm.set_voice_chime(enabled),
             Message::Navigate(page) => self.page = page,
             Message::NavigationModeChanged(mode) => self.navigation_mode = mode,
             Message::EditInvalidAlarm => self.edit_invalid_alarm(),
@@ -461,10 +464,10 @@ impl Component for VoiceApp {
             },
             Message::AlarmDay(day, choice) => self.vm.edit_alarm(|alarm| alarm.set_day(day, choice)),
             Message::PreviewDay(day) => {
-                if let Some(Effect::SynthesizePlay { engine, text, settings }) = self.vm.preview_alarm(day) {
+                if let Some(Effect::SynthesizePlay { engine, text, settings, play_chime }) = self.vm.preview_alarm(day) {
                     self.start_synthesis();
                     let progress = self.synthesis_progress.clone();
-                    _ = context.spawn_background(move |_| match engine.synthesize_with_progress(&text, settings, |s| set_progress(&progress, s)).and_then(|wav| { set_progress(&progress, "再生中…".into()); playback::play_wav(wav) }) {
+                    _ = context.spawn_background(move |_| match engine.synthesize_with_progress(&text, settings, play_chime, |s| set_progress(&progress, s)).and_then(|wav| { set_progress(&progress, "再生中…".into()); playback::play_wav(wav) }) {
                         Ok(()) => Message::PreviewDone,
                         Err(e) => Message::PreviewFailed(format!("{e:#}")),
                     });
