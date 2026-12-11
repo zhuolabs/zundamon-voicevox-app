@@ -31,3 +31,9 @@
 実機の受入記録は [FIRST_RUN_TESTS.md](../FIRST_RUN_TESTS.md) に従い、Windows 11 x64、GPU・ドライバー、Windows App Runtime、VVM件数と測定条件を添えて残す。UI、実音声、起動・試聴の計測結果がそろった段階で正式リリースの判定を行う。
 
 [v0.9.0](https://github.com/zhuolabs/zundamon-voicevox-app/releases/tag/v0.9.0) は Windows CI で作成した検証用プレビュー。実機受入は上記のとおり v1.0 に向けて実施する。
+
+## Windows UIの再設計
+
+- [x] 左ナビゲーション、全画面共通の保存、音声素材の共通設定、パック書き出し専用画面を実装。
+- [x] アラームをプロジェクト全体で保存し、状態と再生方法をドロップダウンで選択する導線を実装。
+- [ ] Windows実機で空のプロジェクトから作成・保存・書き出しまで確認。狭い幅、キーボード操作、VOICEVOXの試聴とエンジン準備中の表示を確認。

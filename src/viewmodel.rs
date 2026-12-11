@@ -1,6 +1,6 @@
 //! UIの状態と振る舞い。副作用はEffectとしてシェルに委譲する。
 use std::{sync::Arc, path::PathBuf};
-use crate::project::{Alarm, DayChoice, Project, Voice, SynthesisSettings, SynthesisOverrides};
+use crate::project::{Alarm, Project, Voice, SynthesisSettings, SynthesisOverrides};
 use uuid::Uuid;
 use crate::engine::{CharacterInfo, StyleInfo, SynthEngine};
 
@@ -35,7 +35,6 @@ pub struct ViewModel {
     pub text: String,
     pub speed: f64,
     pub overrides: SynthesisOverrides,
-    pub defaults_view: bool,
     pub busy: bool,
     pub export_control: Option<Arc<crate::project::ExportControl>>,
     pub export_completed: usize,
@@ -49,8 +48,7 @@ pub struct ViewModel {
     pub saved_path: Option<PathBuf>,
     pub saved_bytes: Option<Vec<u8>>,
     pub dirty: bool,
-    pub alarm_draft: Option<Alarm>,
-    pub schedule_view: bool,
+    pub selected_alarm: Option<Uuid>,
 }
 
 impl ViewModel {
@@ -64,7 +62,6 @@ impl ViewModel {
                 text: String::new(),
                 speed: 1.0,
                 overrides: SynthesisOverrides::default(),
-                defaults_view: false,
                 busy: false,
                 export_control: None,
                 export_completed: 0,
@@ -78,70 +75,103 @@ impl ViewModel {
                 saved_path: None,
                 saved_bytes: None,
                 dirty: false,
-                alarm_draft: None,
-                schedule_view: false,
+                selected_alarm: None,
             },
             Effect::LoadEngine,
         )
     }
 
-    pub fn alarm_pending(&self) -> bool {
-        self.alarm_draft.as_ref().is_some_and(|a| !self.project.alarms.iter().any(|v| v == a))
+    pub fn selected_alarm(&self) -> Option<&Alarm> {
+        self.project.alarms.iter().find(|alarm| Some(alarm.id) == self.selected_alarm)
     }
+
     pub fn select_alarm(&mut self, id: Uuid) {
-        if self.alarm_draft.as_ref().is_some_and(|a| a.id == id) { return; }
-        if self.alarm_pending() { self.status = "編集中のアラームを反映または取消してください".into(); return; }
-        self.alarm_draft = self.project.alarms.iter().find(|a| a.id == id).cloned();
+        if !self.busy && self.project.alarms.iter().any(|alarm| alarm.id == id) {
+            self.selected_alarm = Some(id);
+        }
     }
+
     pub fn new_alarm(&mut self) {
-        if self.alarm_pending() { self.status = "編集中のアラームを反映または取消してください".into(); return; }
-        if let Some(v) = self.project.voices.first() { self.alarm_draft = Some(Alarm::new(v.id)); }
-        else { self.status = "先に音声を登録してください".into(); }
-    }
-    pub fn duplicate_alarm(&mut self) {
-        if self.busy || self.alarm_pending() { return; }
-        if let Some(mut a) = self.alarm_draft.clone() {
-            a.id = Uuid::new_v4();
-            a.name.push_str("（コピー）");
-            self.alarm_draft = Some(a);
-            self.apply_alarm();
-        }
-    }
-    pub fn set_alarm_time_part(&mut self, hour: bool, value: Option<f64>) {
         if self.busy { return; }
-        let Some(value) = value.filter(|v| v.is_finite()) else { return; };
-        if let Some(a) = &mut self.alarm_draft {
-            let (h, m) = a.time.split_once(':').unwrap_or(("06", "30"));
-            let mut h = h.parse::<u8>().unwrap_or(6);
-            let mut m = m.parse::<u8>().unwrap_or(30);
-            if hour { h = value.round().clamp(0.0,23.0) as u8; }
-            else { m = value.round().clamp(0.0,59.0) as u8; }
-            a.time = format!("{h:02}:{m:02}");
+        if let Some(voice) = self.project.voices.first() {
+            let mut alarm = Alarm::new(voice.id);
+            alarm.name = "新しいアラーム".into();
+            self.add_alarm(alarm);
+        } else {
+            self.status = "先に音声を登録してください".into();
         }
     }
-    pub fn apply_alarm(&mut self) {
-        let Some(alarm) = self.alarm_draft.clone() else { return; };
-        let mut candidate = self.project.clone();
-        if let Some(a) = candidate.alarms.iter_mut().find(|a| a.id == alarm.id) { *a = alarm; }
-        else { candidate.alarms.push(alarm); }
-        candidate.alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
-        if let Err(e) = candidate.validate_alarms() { self.status = e.to_string(); return; }
-        self.project = candidate;
-        self.dirty = true;
-        self.status = "アラームを反映しました".into();
+
+    pub fn duplicate_alarm(&mut self) {
+        if self.busy { return; }
+        if let Some(mut alarm) = self.selected_alarm().cloned() {
+            alarm.id = Uuid::new_v4();
+            alarm.name.push_str("（コピー）");
+            self.add_alarm(alarm);
+        }
     }
+
+    fn add_alarm(&mut self, alarm: Alarm) {
+        self.selected_alarm = Some(alarm.id);
+        self.project.alarms.push(alarm);
+        self.sort_alarms();
+        self.dirty = true;
+    }
+
+    fn sort_alarms(&mut self) {
+        self.project.alarms.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+    }
+
+    pub fn edit_alarm(&mut self, edit: impl FnOnce(&mut Alarm)) {
+        if self.busy { return; }
+        let Some(alarm) = self.project.alarms.iter_mut().find(|alarm| Some(alarm.id) == self.selected_alarm) else { return; };
+        let previous = alarm.clone();
+        edit(alarm);
+        if *alarm != previous {
+            self.dirty = true;
+            if alarm.time != previous.time {
+                self.sort_alarms();
+            }
+        }
+    }
+
+    pub fn set_alarm_time_part(&mut self, hour: bool, value: Option<usize>) {
+        let Some(value) = value else { return; };
+        self.edit_alarm(|alarm| {
+            let (h, m) = alarm.time.split_once(':').unwrap_or(("06", "30"));
+            alarm.time = if hour {
+                format!("{:02}:{m}", value.min(23))
+            } else {
+                format!("{h}:{:02}", value.min(59))
+            };
+        });
+    }
+
     pub fn delete_alarm(&mut self) {
-        if let Some(a) = self.alarm_draft.take() {
-            self.project.alarms.retain(|x| x.id != a.id);
+        if self.busy { return; }
+        if let Some(id) = self.selected_alarm.take() {
+            self.project.alarms.retain(|alarm| alarm.id != id);
             self.dirty = true;
         }
     }
-    pub fn change_day(&mut self, day: u8, choice: DayChoice) {
-        if let Some(a) = &mut self.alarm_draft { a.set_day(day, choice); }
+
+    pub fn invalid_alarm(&self) -> Option<(&Alarm, &'static str)> {
+        // Names and active weekdays can be incomplete during editing. The time
+        // and voice pickers only offer values supported by the project format.
+        self.project.alarms.iter().find_map(|alarm| {
+            if alarm.name.trim().is_empty() {
+                Some((alarm, "アラーム名を入力してください"))
+            } else if alarm.weekdays.is_empty() {
+                Some((alarm, "再生する曜日を1日以上選んでください"))
+            } else {
+                None
+            }
+        })
     }
+
     pub fn preview_alarm(&mut self, day: u8) -> Option<Effect> {
         if self.busy { return None; }
-        let id = self.alarm_draft.as_ref()?.effective_voice(day)?;
+        let id = self.selected_alarm()?.effective_voice(day)?;
         let voice = self.project.voices.iter().find(|v| v.id == id)?;
         let engine = self.engine.clone()?;
         self.busy = true;
@@ -256,7 +286,7 @@ impl ViewModel {
     }
     pub fn delete_voice(&mut self) {
         if let Some(id) = self.selected_voice {
-            if self.project.alarms.iter().any(|a| a.references(id)) || self.alarm_draft.as_ref().is_some_and(|a| a.references(id)) {
+            if self.project.alarms.iter().any(|a| a.references(id)) {
                 self.status = "アラームで使用中の音声です。先に参照を解除してください".into(); return;
             }
             self.project.voices.retain(|v| v.id != id);
@@ -272,25 +302,36 @@ impl ViewModel {
             }
         }
     }
-    pub fn has_unsaved_changes(&self) -> bool { self.dirty || self.alarm_pending() }
+    pub fn has_unsaved_changes(&self) -> bool { self.dirty }
     // Called only after the shell has obtained the user\'s discard/save decision.
     pub fn new_project(&mut self) {
         if self.busy { return; }
         self.dirty = false;
         self.project = Project::new();
         if let Some(c) = self.characters.iter().find(|c| c.name == "ずんだもん").or_else(|| self.characters.first()) { self.project.synthesis_defaults.style_id = default_style_id(&c.styles); }
-        self.alarm_draft = None;
+        self.selected_alarm = None;
         self.project_path.clear();
         self.saved_path = None;
         self.saved_bytes = None;
         self.reset_voice();
         self.status = "新規プロジェクト".into();
     }
+    pub fn validate_for(&mut self, operation: &str) -> bool {
+        if let Some((_, message)) = self.invalid_alarm() {
+            self.status = format!("{operation}できません。{message}");
+            return false;
+        }
+        if let Err(error) = self.project.validate() {
+            self.status = format!("{operation}できません。{error}");
+            return false;
+        }
+        true
+    }
+
     pub fn save_project(&mut self, path: PathBuf, save_as: bool) -> Option<Effect> {
         self.sync_voice_text();
         if self.busy { return None; }
-        if self.alarm_pending() { self.apply_alarm(); if self.alarm_pending() { return None; } }
-        if let Err(e) = self.project.validate() { self.status = format!("保存できません: {e}"); return None; }
+        if !self.validate_for("保存") { return None; }
         let expected = if !save_as && self.saved_path.as_ref() == Some(&path) { self.saved_bytes.clone() } else { None };
         self.busy = true;
         Some(Effect::SaveProject { project: self.project.clone(), path, expected })
@@ -305,8 +346,8 @@ impl ViewModel {
         self.saved_path = Some(path);
         self.saved_bytes = Some(bytes);
         self.project = project;
-        self.project.alarms.sort_by(|a,b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
-        self.alarm_draft = None;
+        self.sort_alarms();
+        self.selected_alarm = None;
         self.busy = false;
         self.dirty = false;
         self.reset_voice();
@@ -316,12 +357,11 @@ impl ViewModel {
     pub fn export_project(&mut self, directory: PathBuf) -> Option<Effect> {
         self.sync_voice_text();
         if self.busy || self.project.voices.is_empty() { return None; }
-        if self.alarm_pending() { self.status = "先にアラーム編集を反映してください".into(); return None; }
+        if !self.validate_for("書き出し") { return None; }
         let engine = self.engine.clone()?;
         if self.project.voices.iter().any(|v| !self.characters.iter().any(|c| c.styles.iter().any(|s| s.id == v.settings(self.project.synthesis_defaults).style_id))) {
             self.status = "利用できないスタイルが含まれています".into(); return None;
         }
-        if let Err(e) = self.project.validate() { self.status = e.to_string(); return None; }
         let control = Arc::new(crate::project::ExportControl::default());
         self.export_control = Some(control.clone());
         self.export_completed = 0;
@@ -481,8 +521,7 @@ mod tests {
         let (mut vm, _) = ViewModel::new();
         vm.new_voice();
         vm.new_alarm();
-        vm.alarm_draft.as_mut().unwrap().name = "起床".into();
-        vm.apply_alarm();
+        vm.edit_alarm(|alarm| alarm.name = "起床".into());
         assert_eq!(vm.project.alarms.len(), 1);
         assert!(vm.project.validate().is_err());
         vm.delete_voice();
@@ -494,20 +533,79 @@ mod tests {
         let id = Uuid::new_v4();
         vm.project.voices.push(Voice { id, name: "test".into(), text: "test".into(), style_id: 3, speed: 1.0, file_name: "test.wav".into(), overrides: None });
         vm.new_alarm();
-        vm.alarm_draft.as_mut().unwrap().name = "test".into();
-        vm.set_alarm_time_part(true, Some(22.0));
-        vm.set_alarm_time_part(false, Some(5.0));
-        vm.change_day(7, DayChoice::Off);
-        vm.apply_alarm();
+        vm.edit_alarm(|alarm| alarm.name = "test".into());
+        vm.set_alarm_time_part(true, Some(22));
+        vm.set_alarm_time_part(false, Some(5));
+        vm.edit_alarm(|alarm| alarm.set_day(7, crate::project::DayChoice::Off));
         assert_eq!(vm.project.alarms[0].time, "22:05");
         let original = vm.project.alarms[0].clone();
         vm.duplicate_alarm();
         assert_eq!(vm.project.alarms.len(), 2);
-        let copy = vm.alarm_draft.as_ref().unwrap();
+        let copy = vm.selected_alarm().unwrap();
         assert_ne!(copy.id, original.id);
         assert_eq!(copy.weekdays, original.weekdays);
         assert_eq!(copy.voice_id, original.voice_id);
     }
+
+    #[test]
+    fn project_save_includes_edits_to_multiple_alarms() {
+        let (mut vm, _) = ViewModel::new();
+        vm.new_voice();
+        vm.on_text_changed("時報です".into());
+        vm.new_alarm();
+        let first = vm.selected_alarm.unwrap();
+        vm.edit_alarm(|alarm| {
+            alarm.name = "朝の時報".into();
+            alarm.enabled = false;
+        });
+        vm.new_alarm();
+        let second = vm.selected_alarm.unwrap();
+        vm.edit_alarm(|alarm| {
+            alarm.name = "夕方の時報".into();
+            alarm.playback_mode = crate::project::PlaybackMode::RepeatUntilStopped;
+        });
+        vm.set_alarm_time_part(true, Some(18));
+        vm.select_alarm(first);
+        assert!(vm.has_unsaved_changes());
+        assert!(!vm.selected_alarm().unwrap().enabled);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.voiceproject.json");
+        let Some(Effect::SaveProject { project, path, .. }) = vm.save_project(path, false) else {
+            panic!("プロジェクト全体の保存が開始されなかった");
+        };
+        let reopened = Project::decode(&project.save(&path).unwrap()).unwrap();
+        assert_eq!(reopened.voices.len(), 1);
+        assert_eq!(reopened.alarms[0].id, first);
+        assert_eq!(reopened.alarms[0].name, "朝の時報");
+        assert!(!reopened.alarms[0].enabled);
+        assert_eq!(reopened.alarms[1].id, second);
+        assert_eq!(reopened.alarms[1].time, "18:30");
+        assert_eq!(reopened.alarms[1].playback_mode, crate::project::PlaybackMode::RepeatUntilStopped);
+    }
+
+    #[test]
+    fn invalid_alarm_edit_is_kept_across_selection_and_failed_save() {
+        let (mut vm, _) = ViewModel::new();
+        vm.new_voice();
+        vm.on_text_changed("時報です".into());
+        vm.new_alarm();
+        let invalid = vm.selected_alarm.unwrap();
+        vm.edit_alarm(|alarm| alarm.name.clear());
+        vm.new_alarm();
+        let other = vm.selected_alarm.unwrap();
+        assert_ne!(invalid, other);
+        assert!(!vm.validate_for("書き出し"));
+        assert!(vm.save_project(PathBuf::from("test.voiceproject.json"), false).is_none());
+        assert!(!vm.busy);
+        assert_eq!(vm.invalid_alarm().unwrap().0.id, invalid);
+        vm.select_alarm(invalid);
+        assert!(vm.selected_alarm().unwrap().name.is_empty());
+        vm.edit_alarm(|alarm| alarm.name = "修正した時報".into());
+        assert!(vm.validate_for("保存"));
+        assert_eq!(vm.project.alarms.len(), 2);
+    }
+
     #[test]
     fn common_and_individual_settings() {
         let (mut vm, _) = ViewModel::new();
