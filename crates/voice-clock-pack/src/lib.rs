@@ -58,6 +58,8 @@ pub struct Voice {
     pub speed: f64,
     pub file_name: String,
     #[serde(default)]
+    pub play_chime: bool,
+    #[serde(default)]
     pub overrides: Option<SynthesisOverrides>,
 }
 impl Voice {
@@ -280,7 +282,7 @@ mod tests {
     use super::*;
     fn sample() -> Project {
         let mut p = Project::new();
-        p.voices.push(Voice { id: Uuid::new_v4(), name: "起床".into(), text: "起きるのだ".into(), style_id: 3, speed: 1.0, file_name: "wake.wav".into(), overrides: None });
+        p.voices.push(Voice { id: Uuid::new_v4(), name: "起床".into(), text: "起きるのだ".into(), style_id: 3, speed: 1.0, file_name: "wake.wav".into(), play_chime: false, overrides: None });
         p
     }
     #[test]
