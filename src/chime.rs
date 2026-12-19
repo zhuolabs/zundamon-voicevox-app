@@ -10,35 +10,30 @@ const PAUSE_MS: usize = 100;
 struct Strike {
     onset_ms: usize,
     pitch_hz: f64,
-    strength: f64,
     damping: f64,
 }
 
-// G♯4, F♯4, E4, B3. The first strike is short and the third is accented.
+// E4, C4, D4, G4. The last strike rings longer.
 const STRIKES: [Strike; 4] = [
     Strike {
         onset_ms: 0,
-        pitch_hz: 415.30,
-        strength: 0.85,
-        damping: 2.35,
-    },
-    Strike {
-        onset_ms: 360,
-        pitch_hz: 369.99,
-        strength: 0.92,
-        damping: 1.25,
-    },
-    Strike {
-        onset_ms: 850,
         pitch_hz: 329.63,
-        strength: 1.12,
-        damping: 1.00,
+        damping: 1.30,
+    },
+    Strike {
+        onset_ms: 500,
+        pitch_hz: 261.63,
+        damping: 1.30,
+    },
+    Strike {
+        onset_ms: 1_000,
+        pitch_hz: 293.66,
+        damping: 1.30,
     },
     Strike {
         onset_ms: 1_500,
-        pitch_hz: 246.94,
-        strength: 0.97,
-        damping: 0.86,
+        pitch_hz: 392.00,
+        damping: 0.78,
     },
 ];
 
@@ -98,7 +93,7 @@ fn school_chime(sample_rate: u32) -> impl Iterator<Item = i16> {
                     amplitude * (ratio * phase).sin() * (-decay * decay_time).exp()
                 })
                 .sum();
-            *sample += 7_000.0 * strike.strength * fade * ring;
+            *sample += 7_000.0 * fade * ring;
         }
     }
     samples.into_iter().map(|sample| sample.round() as i16)
@@ -140,12 +135,11 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_four_descending_bell_notes() {
+    fn plays_e_c_d_g_with_a_ringing_tail() {
         let sample_rate = 24_000;
         let samples: Vec<_> = school_chime(sample_rate).collect();
-        let pitches = [415.30, 369.99, 329.63, 246.94];
-        let onsets_ms = [0, 360, 850, 1_500];
-        let mut strike_powers = Vec::new();
+        let pitches = [329.63, 261.63, 293.66, 392.00];
+        let onsets_ms = [0, 500, 1_000, 1_500];
         for (onset, expected) in onsets_ms.into_iter().zip(pitches) {
             let start = (onset + 25) * 24;
             let window = &samples[start..start + 180 * 24];
@@ -163,7 +157,6 @@ mod tests {
                 real * real + imaginary * imaginary
             };
             let power = power_at(expected);
-            strike_powers.push(power);
             assert!(power > 1.0e12);
             assert!(power_at(expected * 0.5) > power * 0.2);
             assert!(pitches
@@ -171,6 +164,8 @@ mod tests {
                 .filter(|&pitch| pitch != expected)
                 .all(|pitch| power > power_at(pitch) * 3.0));
         }
-        assert!(strike_powers[2] > strike_powers[0] * 1.5);
+        assert!(samples[2_700 * 24..2_800 * 24]
+            .iter()
+            .any(|&sample| sample.abs() > 150));
     }
 }
