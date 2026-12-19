@@ -6,9 +6,23 @@ use std::io::Cursor;
 
 // The descending Westminster school-chime phrase: G♯4, F♯4, E4, B3.
 const NOTES_HZ: [f64; 4] = [415.30, 369.99, 329.63, 246.94];
-const NOTE_INTERVAL_MS: usize = 460;
-const BELL_TAIL_MS: usize = 900;
+const NOTE_INTERVAL_MS: usize = 500;
+const BELL_TAIL_MS: usize = 1_450;
 const PAUSE_MS: usize = 100;
+
+// Frequency ratio to the strike pitch, amplitude, and decay per second.
+// The hum outlasts the brighter modes excited by the clapper.
+const BELL_MODES: [(f64, f64, f64); 9] = [
+    (0.50, 0.39, 1.85),  // Hum, an octave below the strike pitch
+    (1.00, 0.60, 3.00),  // Prime
+    (1.189, 0.28, 3.80), // Tierce, a minor third above the prime
+    (1.498, 0.17, 4.40), // Quint
+    (2.00, 0.50, 6.20),  // Nominal
+    (2.67, 0.22, 8.50),
+    (3.49, 0.36, 15.00),
+    (4.18, 0.31, 23.00),
+    (5.43, 0.21, 35.00),
+];
 
 /// Preserve the speech samples and the original WAV sample rate and channels.
 pub fn prepend(speech: &[u8]) -> Result<Vec<u8>> {
@@ -43,14 +57,15 @@ fn school_chime(sample_rate: u32) -> impl Iterator<Item = i16> {
         for (offset, sample) in samples[start..start + tail_frames].iter_mut().enumerate() {
             let time = offset as f64 / sample_rate;
             let remaining = (tail_frames - 1 - offset) as f64 / sample_rate;
-            let fade = (time / 0.006).min(1.0) * (remaining / 0.07).min(1.0);
+            let fade = (time / 0.002).min(1.0) * (remaining / 0.16).min(1.0);
             let phase = TAU * frequency * time;
-            // The higher, inharmonic partials fade faster than the bell's pitch.
-            let ring = phase.sin() * (-3.7 * time).exp()
-                + 0.26 * (2.0 * phase).sin() * (-6.0 * time).exp()
-                + 0.20 * (2.76 * phase).sin() * (-12.0 * time).exp()
-                + 0.11 * (4.08 * phase).sin() * (-19.0 * time).exp();
-            *sample += 7_200.0 * fade * ring;
+            let ring: f64 = BELL_MODES
+                .iter()
+                .map(|&(ratio, amplitude, decay)| {
+                    amplitude * (ratio * phase).sin() * (-decay * time).exp()
+                })
+                .sum();
+            *sample += 7_000.0 * fade * ring;
         }
     }
     samples.into_iter().map(|sample| sample.round() as i16)
@@ -80,7 +95,7 @@ mod tests {
         let mut reader = WavReader::new(Cursor::new(wav)).unwrap();
         assert_eq!(reader.spec(), spec);
         let samples: Vec<i16> = reader.samples().collect::<Result<_, _>>().unwrap();
-        let (prefix, speech) = samples.split_at(2_380 * 24 * 2);
+        let (prefix, speech) = samples.split_at(3_050 * 24 * 2);
         assert_eq!(speech, original_samples);
         assert!(prefix.iter().any(|&sample| sample != 0));
         assert!(prefix
@@ -97,7 +112,7 @@ mod tests {
         let samples: Vec<_> = school_chime(sample_rate).collect();
         let pitches = [415.30, 369.99, 329.63, 246.94];
         for (note, expected) in pitches.into_iter().enumerate() {
-            let start = (note * 460 + 25) * 24;
+            let start = (note * 500 + 25) * 24;
             let window = &samples[start..start + 180 * 24];
             let power_at = |pitch: f64| {
                 let (real, imaginary) = window.iter().enumerate().fold(
@@ -114,6 +129,7 @@ mod tests {
             };
             let power = power_at(expected);
             assert!(power > 1.0e12);
+            assert!(power_at(expected * 0.5) > power * 0.2);
             assert!(pitches
                 .into_iter()
                 .filter(|&pitch| pitch != expected)
