@@ -4,11 +4,43 @@ use hound::{SampleFormat, WavReader, WavWriter};
 use std::f64::consts::TAU;
 use std::io::Cursor;
 
-// The descending Westminster school-chime phrase: G♯4, F♯4, E4, B3.
-const NOTES_HZ: [f64; 4] = [415.30, 369.99, 329.63, 246.94];
-const NOTE_INTERVAL_MS: usize = 500;
 const BELL_TAIL_MS: usize = 1_450;
 const PAUSE_MS: usize = 100;
+
+struct Strike {
+    onset_ms: usize,
+    pitch_hz: f64,
+    strength: f64,
+    damping: f64,
+}
+
+// G♯4, F♯4, E4, B3. The first strike is short and the third is accented.
+const STRIKES: [Strike; 4] = [
+    Strike {
+        onset_ms: 0,
+        pitch_hz: 415.30,
+        strength: 0.85,
+        damping: 2.35,
+    },
+    Strike {
+        onset_ms: 360,
+        pitch_hz: 369.99,
+        strength: 0.92,
+        damping: 1.25,
+    },
+    Strike {
+        onset_ms: 850,
+        pitch_hz: 329.63,
+        strength: 1.12,
+        damping: 1.00,
+    },
+    Strike {
+        onset_ms: 1_500,
+        pitch_hz: 246.94,
+        strength: 0.97,
+        damping: 0.86,
+    },
+];
 
 // Frequency ratio to the strike pitch, amplitude, and decay per second.
 // The hum outlasts the brighter modes excited by the clapper.
@@ -49,23 +81,24 @@ pub fn prepend(speech: &[u8]) -> Result<Vec<u8>> {
 fn school_chime(sample_rate: u32) -> impl Iterator<Item = i16> {
     let frames = |ms| sample_rate as usize * ms / 1000;
     let tail_frames = frames(BELL_TAIL_MS);
-    let last_strike = frames((NOTES_HZ.len() - 1) * NOTE_INTERVAL_MS);
+    let last_strike = frames(STRIKES[STRIKES.len() - 1].onset_ms);
     let mut samples = vec![0.0; last_strike + tail_frames + frames(PAUSE_MS)];
     let sample_rate = f64::from(sample_rate);
-    for (note, frequency) in NOTES_HZ.into_iter().enumerate() {
-        let start = frames(note * NOTE_INTERVAL_MS);
+    for strike in STRIKES {
+        let start = frames(strike.onset_ms);
         for (offset, sample) in samples[start..start + tail_frames].iter_mut().enumerate() {
             let time = offset as f64 / sample_rate;
             let remaining = (tail_frames - 1 - offset) as f64 / sample_rate;
             let fade = (time / 0.002).min(1.0) * (remaining / 0.16).min(1.0);
-            let phase = TAU * frequency * time;
+            let phase = TAU * strike.pitch_hz * time;
+            let decay_time = time * strike.damping;
             let ring: f64 = BELL_MODES
                 .iter()
                 .map(|&(ratio, amplitude, decay)| {
-                    amplitude * (ratio * phase).sin() * (-decay * time).exp()
+                    amplitude * (ratio * phase).sin() * (-decay * decay_time).exp()
                 })
                 .sum();
-            *sample += 7_000.0 * fade * ring;
+            *sample += 7_000.0 * strike.strength * fade * ring;
         }
     }
     samples.into_iter().map(|sample| sample.round() as i16)
@@ -111,8 +144,10 @@ mod tests {
         let sample_rate = 24_000;
         let samples: Vec<_> = school_chime(sample_rate).collect();
         let pitches = [415.30, 369.99, 329.63, 246.94];
-        for (note, expected) in pitches.into_iter().enumerate() {
-            let start = (note * 500 + 25) * 24;
+        let onsets_ms = [0, 360, 850, 1_500];
+        let mut strike_powers = Vec::new();
+        for (onset, expected) in onsets_ms.into_iter().zip(pitches) {
+            let start = (onset + 25) * 24;
             let window = &samples[start..start + 180 * 24];
             let power_at = |pitch: f64| {
                 let (real, imaginary) = window.iter().enumerate().fold(
@@ -128,6 +163,7 @@ mod tests {
                 real * real + imaginary * imaginary
             };
             let power = power_at(expected);
+            strike_powers.push(power);
             assert!(power > 1.0e12);
             assert!(power_at(expected * 0.5) > power * 0.2);
             assert!(pitches
@@ -135,5 +171,6 @@ mod tests {
                 .filter(|&pitch| pitch != expected)
                 .all(|pitch| power > power_at(pitch) * 3.0));
         }
+        assert!(strike_powers[2] > strike_powers[0] * 1.5);
     }
 }
